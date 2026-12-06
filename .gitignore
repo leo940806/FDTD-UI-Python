@@ -3,4 +3,5 @@
 !*.py
 !*.m
 !*.txt
+!*.md
 !.gitignore
