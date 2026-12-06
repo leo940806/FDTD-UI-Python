@@ -1,0 +1,430 @@
+import threading
+import time
+import math
+import tkinter as tk
+import unittest
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+import fdtd_ui
+from fdtd import C, COURANT, EPSILON0, MU0, FDTD, MaterialBlock, Point, cell_index
+
+
+class SceneTests(unittest.TestCase):
+    def test_custom_grid_validation_scene_and_simulation(self):
+        grid = fdtd_ui.grid_from_extents((0.24, 0.16, 0.18), (0.02, 0.02, 0.03))
+        self.assertEqual(grid.shape, (12, 8, 6))
+        source = Point((0.07, 0.05, 0.07), "Ex")
+        block = MaterialBlock((0.1, 0.04, 0.03), (0.14, 0.08, 0.09), 4, 1, 0.01)
+        settings = fdtd_ui.SliceSettings("Ex", ("xy", "xz", "yz"), (0.07, 0.05, 0.07), 2)
+        objects = [("Block", block), ("Source", source), ("Detector", source)]
+        document = fdtd_ui.scene_data("Empty", objects, 8, 0.07, settings, grid)
+        self.assertEqual(fdtd_ui.parse_scene(json.loads(json.dumps(document))),
+                         ("Empty", objects, 8, 0.07, settings, grid))
+        times, signals, data = fdtd_ui.simulate("Empty", (block,), (source,), (source,), 8,
+                                                threading.Event(), lambda *_: None, settings, grid)
+        dt = COURANT / (C * math.sqrt(sum(1 / d**2 for d in grid.spacing)))
+        np.testing.assert_allclose(times[0], dt, rtol=1e-12)
+        np.testing.assert_array_equal(data["spacing"], grid.spacing)
+        np.testing.assert_array_equal(data["indices"], [4, 4, 5])
+        self.assertGreater(float(signals[0, 1]), 0)
+        self.assertTrue(np.any(data["epsilon_r_0"] == np.float32(4)))
+        for extents, spacing in [
+            ((0.25, 0.16, 0.18), (0.02, 0.02, 0.03)),
+            ((0.0, 0.16, 0.18), (0.02, 0.02, 0.03)),
+            ((0.24, 0.16, 0.18), (0.02, float("nan"), 0.03)),
+            ((0.06, 0.16, 0.18), (0.02, 0.02, 0.03)),
+        ]:
+            with self.subTest(extents=extents, spacing=spacing), self.assertRaises(ValueError):
+                fdtd_ui.grid_from_extents(extents, spacing)
+        with self.assertRaisesRegex(ValueError, "PCB mode"):
+            fdtd_ui.build_simulation("PCB", (), (), grid)
+        document["grid_shape"] = [12, 8.5, 6]
+        with self.assertRaises(ValueError):
+            fdtd_ui.parse_scene(document)
+
+    def test_blocks_and_multiple_sources_use_physical_coordinates(self):
+        block = MaterialBlock((0.02, 0.02, 0.02), (0.04, 0.04, 0.04), 4, 2, 0.1)
+        override = MaterialBlock((0.03, 0.03, 0.03), (0.04, 0.04, 0.04), 3, 1, 0)
+        points = (Point((0.025, 0.025, 0.025), "Ex"), Point((0.065, 0.035, 0.045), "Hz"))
+        sim = FDTD(None, None, (10, 10, 10), blocks=(block, override), sources=points)
+        eps, mu, sigma = sim.material
+        inside = (sim.pml + 2, sim.pml + 2, sim.pml + 2)
+        overlap = (sim.pml + 3, sim.pml + 3, sim.pml + 3)
+        outside = (sim.pml + 4, sim.pml + 4, sim.pml + 4)
+        self.assertAlmostEqual(float(eps[inside]) / EPSILON0, 4, places=5)
+        self.assertAlmostEqual(float(mu[inside]) / MU0, 2, places=5)
+        self.assertAlmostEqual(float(sigma[inside]), 0.1, places=5)
+        self.assertAlmostEqual(float(eps[overlap]) / EPSILON0, 3, places=5)
+        self.assertEqual(float(sigma[outside]), 0)
+        pml_mask = np.ones(sigma.shape, dtype=bool)
+        pml_mask[sim.pml:-sim.pml, sim.pml:-sim.pml, sim.pml:-sim.pml] = False
+        self.assertFalse(np.any(sigma[pml_mask]))
+        sim.step(2)
+        for point in points:
+            component, index = sim.point_index(point)
+            self.assertAlmostEqual(float(getattr(sim, component)[index]),
+                                   10 * np.exp(-0.5 * ((2 - 50) / (50 / 2.35482))**2), places=5)
+        self.assertEqual(np.count_nonzero(sim.ex), 1)
+
+    def test_invalid_scene_is_rejected(self):
+        bad_blocks = (
+            MaterialBlock((0, 0, 0), (0.02, 0.02, 0.02), 0.5, 1, 0),
+            MaterialBlock((0, 0, 0), (0.02, 0.02, 0.02), 1, 1, -1),
+            MaterialBlock((0, 0, 0), (0.004, 0.02, 0.02), 1, 1, 0),
+            MaterialBlock((0, 0, 0), (0.11, 0.02, 0.02), 1, 1, 0),
+            MaterialBlock((0, 0, 0), (0.02, 0.02, 0.02), 1, 1, 1e100),
+        )
+        for block in bad_blocks[:-1]:
+            with self.subTest(block=block), self.assertRaises(ValueError):
+                FDTD(None, None, (10, 10, 10), blocks=(block,), sources=())
+        with self.assertRaises(FloatingPointError):
+            FDTD(None, None, (10, 10, 10), blocks=(bad_blocks[-1],), sources=())
+        stable = MaterialBlock((0, 0, 0), (0.02, 0.02, 0.02), 0.9, 1, 0)
+        FDTD(None, None, (10, 10, 10), blocks=(stable,), sources=())
+        point = Point((0.025, 0.025, 0.025), "Ex")
+        with self.assertRaisesRegex(ValueError, "Two sources"):
+            FDTD(None, None, (10, 10, 10), sources=(point, point))
+        with self.assertRaises(ValueError):
+            FDTD(None, None, (10, 10, 10), sources=(Point((0.1, 0, 0), "Ex"),))
+
+    def test_grid_line_coordinates_are_not_shifted_by_float_roundoff(self):
+        self.assertEqual(cell_index(0.29, 100, 0.01), 29)
+        self.assertEqual(cell_index(0.29 - 1e-8, 100, 0.01), 28)
+        self.assertEqual(cell_index(0, 100, 0.01), 0)
+        with self.assertRaises(ValueError):
+            cell_index(1, 100, 0.01)
+
+    def test_multiple_detectors_and_cancellation(self):
+        source = Point((0.025, 0.025, 0.025), "Ex")
+        detectors = (source, Point((0.025, 0.025, 0.025), "Hz"))
+        progress = []
+        grid = fdtd_ui.Grid((10, 10, 10))
+        times, signals, recording = fdtd_ui.simulate("Empty", (), (source,), detectors, 10,
+                                                     threading.Event(), lambda n, total: progress.append((n, total)), grid=grid)
+        self.assertIsNone(recording)
+        self.assertEqual(signals.shape, (2, 9))
+        self.assertEqual(times.shape, (9,))
+        self.assertGreater(float(signals[0, 1]), 0)
+        self.assertEqual(progress[-1], (8, 8))
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(InterruptedError):
+            fdtd_ui.simulate("Empty", (), (source,), detectors, 10, cancel, lambda *_: None, grid=grid)
+
+    def test_recorded_slices_match_scene_and_actual_solver_steps(self):
+        source = Point((0.025, 0.025, 0.025), "Ex")
+        block = MaterialBlock((0.04, 0.02, 0.02), (0.06, 0.04, 0.04), 4, 1, 0.1)
+        settings = fdtd_ui.SliceSettings("Ex", ("xy", "xz", "yz"), (0.025, 0.025, 0.025), 2)
+        grid = fdtd_ui.Grid((10, 10, 10))
+        _, signals, data = fdtd_ui.simulate("Empty", (block,), (source,), (source,), 8,
+                                             threading.Event(), lambda *_: None, settings, grid)
+        self.assertIsNotNone(data)
+        self.assertEqual(list(data["samples"]), [1, 3, 5, 7])
+        sim = FDTD(None, None, (10, 10, 10), blocks=(block,), sources=(source,))
+        indices = [sim.pml + 3] * 3
+        self.assertEqual(list(data["indices"]), indices)
+        for sample_index, t in enumerate(data["samples"]):
+            while sim.time_index < t:
+                sim.step(sim.time_index + 1)
+            p = indices[0] - 1
+            for i, expected in enumerate((sim.ex[:, :, p], sim.ex[:, p, :], sim.ex[p, :, :])):
+                np.testing.assert_array_equal(data[f"slice_{i}"][sample_index], expected)
+        self.assertTrue(np.any(data["slice_0"]))
+        self.assertGreater(float(signals[0, 1]), 0)
+        self.assertTrue(np.any(data["epsilon_r_0"] == np.float32(4)))
+
+    def test_scene_json_round_trip_and_validation(self):
+        objects = [("Block", MaterialBlock((0.1, 0.2, 0.1), (0.3, 0.4, 0.3), 4.2, 1, 0.1)),
+                   ("Source", Point((0.12, 0.25, 0.2), "Ex")),
+                   ("Detector", Point((0.2, 0.3, 0.2), "Hz"))]
+        settings = fdtd_ui.SliceSettings("Ey", ("xy", "yz"), (0.25, 0.3), 3)
+        document = fdtd_ui.scene_data("PCB", objects, 300, 0.25, settings)
+        self.assertEqual(fdtd_ui.parse_scene(json.loads(json.dumps(document))),
+                         ("PCB", objects, 300, 0.25, settings, fdtd_ui.Grid()))
+        invalid = json.loads(json.dumps(document))
+        invalid["objects"][0]["properties"]["upper"][2] = 0.9
+        with self.assertRaises(ValueError):
+            fdtd_ui.parse_scene(invalid)
+        invalid = json.loads(json.dumps(document))
+        invalid["animation"]["interval"] = 0
+        with self.assertRaises(ValueError):
+            fdtd_ui.parse_scene(invalid)
+
+
+class DesktopTests(unittest.TestCase):
+    def test_detector_plot_time_gain(self):
+        from matplotlib.figure import Figure
+
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            figure = Figure()
+            editor = object.__new__(fdtd_ui.Editor)
+            editor.root = root
+            times = np.array([1e-9, 2e-9, 3e-9, 4e-9])
+            signals = np.array([[0, 1, -0.01, 1e-12], [0, -1, 0.1, 0]], dtype=np.float32)
+            original = signals.copy()
+            detectors = (Point((0, 0, 0), "Ex"), Point((0, 0, 0), "Hz"))
+            with patch("matplotlib.figure.Figure", return_value=figure):
+                editor.show_results(times, signals, detectors)
+            window = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+            controls = window.winfo_children()[0]
+            entries = [child for child in controls.winfo_children() if isinstance(child, tk.ttk.Entry)]
+            button = next(child for child in controls.winfo_children() if isinstance(child, tk.ttk.Button))
+            electric, magnetic = figure.axes
+            np.testing.assert_array_equal(electric.lines[0].get_ydata(), signals[0])
+            np.testing.assert_array_equal(magnetic.lines[0].get_ydata(), signals[1])
+            np.testing.assert_allclose(electric.lines[0].get_xdata(), [1, 2, 3, 4])
+            np.testing.assert_allclose(magnetic.lines[0].get_xdata(), [1.5, 2.5, 3.5, 4.5])
+            self.assertEqual(electric.get_ylabel(), "E (V/m)")
+            self.assertEqual(magnetic.get_ylabel(), "H (A/m)")
+
+            for entry, value in zip(entries, ("2", "20")):
+                entry.delete(0, "end")
+                entry.insert(0, value)
+            button.invoke()
+            np.testing.assert_allclose(electric.lines[0].get_ydata(), [0, 1, -0.1, 1e-10], rtol=1e-6)
+            np.testing.assert_allclose(magnetic.lines[0].get_ydata(), [0, -np.sqrt(10), np.sqrt(10), 0],
+                                       rtol=1e-6)
+            np.testing.assert_array_equal(signals, original)
+            button.invoke()
+            np.testing.assert_allclose(electric.lines[0].get_ydata(), [0, 1, -0.1, 1e-10], rtol=1e-6)
+
+            for value in ("-1", "nan", "1e9"):
+                with self.subTest(value=value), patch("fdtd_ui.messagebox.showerror") as error:
+                    entries[1].delete(0, "end")
+                    entries[1].insert(0, value)
+                    button.invoke()
+                    error.assert_called_once()
+            np.testing.assert_allclose(electric.lines[0].get_ydata(), [0, 1, -0.1, 1e-10], rtol=1e-6)
+            entries[1].delete(0, "end")
+            entries[1].insert(0, "0")
+            button.invoke()
+            np.testing.assert_array_equal(electric.lines[0].get_ydata(), original[0])
+            np.testing.assert_array_equal(magnetic.lines[0].get_ydata(), original[1])
+        finally:
+            root.update_idletasks()
+            root.destroy()
+
+    def test_apply_custom_grid_editing_scene_and_run(self):
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            root.update()
+            for variable, value in zip(editor.grid_extents, ("0.24", "0.16", "0.18")):
+                variable.set(value)
+            for variable, value in zip(editor.grid_spacing, ("0.02", "0.02", "0.03")):
+                variable.set(value)
+            with patch("fdtd_ui.messagebox.showerror") as error:
+                editor.start()
+                error.assert_called_once()
+            editor.apply_grid_button.invoke()
+            grid = fdtd_ui.Grid((12, 8, 6), (0.02, 0.02, 0.03))
+            self.assertEqual(editor.grid, grid)
+            self.assertIn("12 x 8 x 6", editor.grid_summary.get())
+            root.update()
+            left, top, width, height = editor.bounds()
+            self.assertAlmostEqual(width / height, 1.5)
+            editor.view_z.set("0.07")
+            for plane, value in (("xy", "0.07"), ("xz", "0.05"), ("yz", "0.07")):
+                editor.slice_positions[plane].set(value)
+            editor.tool.set("Source")
+            editor.values["z0"].set("0.06")
+            editor.canvas.event_generate("<ButtonPress-1>", x=int(left + width / 2), y=int(top + height / 2))
+            editor.canvas.event_generate("<ButtonRelease-1>", x=int(left + width / 2), y=int(top + height / 2))
+            self.assertEqual(len(editor.objects), 1)
+            source = editor.objects[0][1]
+            self.assertAlmostEqual(source.position[0], 0.12, delta=0.001)
+            self.assertAlmostEqual(source.position[1], 0.08, delta=0.001)
+            editor.objects.append(("Detector", Point((0.14, 0.08, 0.06), "Ex")))
+            editor.steps.set("8")
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "custom.json"
+                with patch("fdtd_ui.filedialog.asksaveasfilename", return_value=str(path)):
+                    editor.save_scene()
+                self.assertTrue(path.exists())
+                editor.grid_extents[0].set("0.1")
+                with patch("fdtd_ui.messagebox.showerror") as error:
+                    editor.apply_grid_button.invoke()
+                    error.assert_called_once()
+                self.assertEqual(editor.grid, grid)
+                with patch("fdtd_ui.filedialog.askopenfilename", return_value=str(path)):
+                    editor.open_scene()
+                self.assertEqual(editor.grid, grid)
+                self.assertEqual(editor.grid_extents[0].get(), str(grid.size[0]))
+                with patch.object(fdtd_ui, "show_slice_data"):
+                    editor.start()
+                    deadline = time.monotonic() + 30
+                    while editor.worker and editor.worker.is_alive() and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.02)
+                    editor.poll()
+                self.assertEqual(editor.status.get(), "Simulation complete.")
+                np.testing.assert_array_equal(editor.slice_data["spacing"], grid.spacing)
+            editor.mode.set("PCB")
+            with patch("fdtd_ui.messagebox.showerror") as error:
+                editor.on_base(None)
+                error.assert_called_once()
+            self.assertEqual(editor.mode.get(), "Empty")
+            for variable, value in zip(editor.grid_extents, ("20", "20", "15")):
+                variable.set(value)
+            editor.apply_grid_button.invoke()
+            self.assertEqual(editor.grid.shape, (1000, 1000, 500))
+            old_worker = editor.worker
+            with patch("fdtd_ui.messagebox.askyesno", return_value=False) as confirm:
+                editor.start()
+                confirm.assert_called_once()
+            self.assertIs(editor.worker, old_worker)
+        finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
+            root.destroy()
+
+    def test_assign_material_presets_custom_and_round_trip(self):
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            block = MaterialBlock((0.02, 0.02, 0.02), (0.06, 0.06, 0.06), 4, 1, 0)
+            point = Point((0.02, 0.02, 0.02), "Ex")
+            editor.objects = [("Block", block), ("Source", point)]
+            editor.update_list()
+            root.update()
+            with patch("fdtd_ui.messagebox.showerror") as error:
+                editor.assign_material_button.invoke()
+                error.assert_called_once()
+            editor.listbox.selection_set(0)
+            editor.listbox.event_generate("<<ListboxSelect>>")
+            root.update()
+            editor.values["x0"].set("not a coordinate")
+            for name, properties in fdtd_ui.MATERIAL_PRESETS.items():
+                with self.subTest(material=name):
+                    editor.material_choice.set(name)
+                    editor.material_menu.event_generate("<<ComboboxSelected>>")
+                    self.assertEqual(editor.objects[0][1].lower, block.lower)
+                    editor.assign_material_button.invoke()
+                    assigned = editor.objects[0][1]
+                    self.assertEqual((assigned.lower, assigned.upper), (block.lower, block.upper))
+                    self.assertEqual((assigned.epsilon_r, assigned.mu_r, assigned.conductivity), properties)
+                    sim = FDTD(None, None, (10, 10, 10), blocks=(assigned,), sources=())
+                    idx = (sim.pml + 3,) * 3
+                    np.testing.assert_allclose(
+                        [sim.material[0][idx] / EPSILON0, sim.material[1][idx] / MU0,
+                         sim.material[2][idx]], properties, rtol=1e-6)
+                    editor.set_form(assigned)
+                    self.assertEqual(editor.material_choice.get(), name)
+            editor.values["epsilon_r"].set("9")
+            editor.values["mu_r"].set("1.2")
+            editor.values["conductivity"].set("0.04")
+            self.assertEqual(editor.material_choice.get(), "Custom")
+            editor.assign_material_button.invoke()
+            custom = editor.objects[0][1]
+            self.assertEqual((custom.epsilon_r, custom.mu_r, custom.conductivity), (9, 1.2, 0.04))
+            settings = editor.settings()
+            document = fdtd_ui.scene_data("Empty", editor.objects, 20, 0.25, settings)
+            _, objects, _, _, _, _ = fdtd_ui.parse_scene(json.loads(json.dumps(document)))
+            self.assertEqual(objects, editor.objects)
+            sim = FDTD(None, None, (10, 10, 10), blocks=(custom,), sources=())
+            idx = (sim.pml + 3,) * 3
+            self.assertAlmostEqual(float(sim.material[0][idx]) / EPSILON0, 9, places=5)
+            self.assertAlmostEqual(float(sim.material[1][idx]) / MU0, 1.2, places=5)
+            self.assertAlmostEqual(float(sim.material[2][idx]), 0.04, places=6)
+
+            editor.values["conductivity"].set("-1")
+            with patch("fdtd_ui.messagebox.showerror") as error:
+                editor.assign_material_button.invoke()
+                error.assert_called_once()
+            self.assertEqual(editor.objects[0][1], custom)
+            editor.listbox.selection_clear(0, "end")
+            editor.listbox.selection_set(1)
+            editor.listbox.event_generate("<<ListboxSelect>>")
+            root.update()
+            with patch("fdtd_ui.messagebox.showerror") as error:
+                editor.assign_material_button.invoke()
+                error.assert_called_once()
+            self.assertEqual(editor.objects[1][1], point)
+        finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
+            root.destroy()
+
+    def test_draw_edit_run_and_plot(self):
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            root.update()
+            canvas = editor.canvas
+            left, top, width, height = editor.bounds()
+
+            def click(x, y):
+                px = int(left + x * width)
+                py = int(top + (1 - y) * height)
+                canvas.event_generate("<ButtonPress-1>", x=px, y=py)
+                canvas.event_generate("<ButtonRelease-1>", x=px, y=py)
+                root.update()
+
+            editor.tool.set("Block")
+            canvas.event_generate("<ButtonPress-1>", x=int(left+0.2*width), y=int(top+0.8*height))
+            canvas.event_generate("<B1-Motion>", x=int(left+0.4*width), y=int(top+0.6*height))
+            self.assertTrue(canvas.find_withtag("drag_preview"))
+            canvas.event_generate("<ButtonRelease-1>", x=int(left+0.4*width), y=int(top+0.6*height))
+            root.update()
+            self.assertEqual(len(editor.objects), 1)
+            editor.tool.set("Source")
+            click(0.5, 0.5)
+            editor.tool.set("Detector")
+            editor.values["component"].set("Hz")
+            click(0.55, 0.5)
+            self.assertEqual([kind for kind, _ in editor.objects], ["Block", "Source", "Detector"])
+            editor.values["z0"].set("0.3")
+            editor.apply_selected()
+            self.assertEqual(editor.objects[2][1].position[2], 0.3)
+            editor.steps.set("8")
+            with patch.object(fdtd_ui, "show_slice_data") as play:
+                editor.start()
+                deadline = time.monotonic() + 30
+                while editor.worker and editor.worker.is_alive() and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.02)
+                root.update()
+                editor.poll()
+                play.assert_called_once_with(editor.slice_data, block=False, autoplay=False)
+            self.assertEqual(editor.status.get(), "Simulation complete.")
+            self.assertTrue(any(isinstance(child, tk.Toplevel) for child in root.winfo_children()))
+            self.assertIsNotNone(editor.slice_data)
+            with tempfile.TemporaryDirectory() as directory:
+                scene = Path(directory) / "scene.json"
+                archive = Path(directory) / "slices.npz"
+                with patch("fdtd_ui.filedialog.asksaveasfilename", return_value=str(scene)):
+                    editor.save_scene()
+                self.assertTrue(scene.exists())
+                original = editor.objects.copy()
+                editor.objects.clear()
+                with patch("fdtd_ui.filedialog.askopenfilename", return_value=str(scene)):
+                    editor.open_scene()
+                self.assertEqual(editor.objects, original)
+                scene.write_text('{"version": 1, "objects": []}', encoding="utf-8")
+                with patch("fdtd_ui.filedialog.askopenfilename", return_value=str(scene)), \
+                        patch("fdtd_ui.messagebox.showerror") as error:
+                    editor.open_scene()
+                    error.assert_called_once()
+                self.assertEqual(editor.objects, original)
+                with patch("fdtd_ui.filedialog.asksaveasfilename", return_value=str(archive)):
+                    editor.save_slices()
+                with np.load(archive, allow_pickle=False) as data:
+                    np.testing.assert_array_equal(data["slice_0"], editor.slice_data["slice_0"])
+                    self.assertIn("epsilon_r_0", data.files)
+                with patch("fdtd_ui.filedialog.asksaveasfilename", return_value=str(archive)), \
+                        patch("fdtd_ui.messagebox.showerror") as error:
+                    editor.save_slices()
+                    error.assert_called_once()
+        finally:
+            root.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()
