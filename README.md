@@ -41,8 +41,11 @@ Tcl/Tk component of your Python installation.
 2. Set the physical domain maximum and grid spacing in metres, then select
    **Apply Grid**. The default grid is 100 x 100 x 50 cells at 0.01 m
    spacing. PCB mode requires this default grid.
-3. Select **Block** and drag on the XY view to add a material block. Set its
-   z bounds and material properties in the property panel. Select a material
+3. Select **Block** and drag on the XY view to add a rectangular block, or
+   select **Circle** and click its centre followed by a point on its radius.
+   The circle is extruded between its z bounds to form a cylinder. Set the
+   z bounds and material properties in the property panel. Circle centre
+   coordinates use x0 and y0; its radius can also be edited in the panel. Select a material
    preset and **Assign Material**, or enter custom values. Use **Apply to
    selected object** to apply property edits.
 4. Select **Source** and click in the XY view; set its z position and field
@@ -65,8 +68,10 @@ them. A saved slice archive can be replayed without running a simulation:
 ```
 
 Coordinates refer to the unpadded physical domain; PML absorbing layers are
-added outside it. Points map to the containing grid cell. Later material blocks
-override earlier blocks. Sources impose a hard Gaussian pulse on the chosen
+added outside it. Points map to the containing grid cell. Circles include XY
+cell centres on or inside their radius and z cell centres in their half-open
+z bounds; the entire circle must fit within the XY domain. Later material blocks
+override earlier blocks, including circles. Sources impose a hard Gaussian pulse on the chosen
 field component, so a detector at the same cell and component records the
 imposed source rather than an independent reflected field.
 

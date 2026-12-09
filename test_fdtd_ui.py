@@ -11,10 +11,54 @@ from unittest.mock import patch
 import numpy as np
 
 import fdtd_ui
-from fdtd import C, COURANT, EPSILON0, MU0, FDTD, MaterialBlock, Point, cell_index
+from fdtd import C, COURANT, EPSILON0, MU0, FDTD, MaterialBlock, MaterialCircle, Point, cell_index
 
 
 class SceneTests(unittest.TestCase):
+    def test_circle_scene_solver_and_overlap(self):
+        grid = fdtd_ui.Grid((10, 10, 10), (0.01, 0.02, 0.01))
+        circle = MaterialCircle((0.045, 0.09), 0.03, 0.02, 0.05, 4, 2, 0.1)
+        override = MaterialBlock((0.04, 0.08, 0.03), (0.05, 0.10, 0.04), 3, 1, 0)
+        settings = fdtd_ui.SliceSettings("Ex", ("xy",), (0.025,), 1)
+        objects = [("Circle", circle), ("Block", override)]
+        scene = fdtd_ui.scene_data("Empty", objects, 8, 0.025, settings, grid)
+        self.assertEqual(fdtd_ui.parse_scene(json.loads(json.dumps(scene)))[1], objects)
+        point = Point((0.045, 0.09, 0.025), "Ex")
+        _, _, recording = fdtd_ui.simulate("Empty", (circle,), (point,), (point,), 4,
+                                           threading.Event(), lambda *_: None, settings, grid)
+        self.assertAlmostEqual(float(recording["epsilon_r_0"][4 + 2, 4 + 2]), 4, places=5)
+        sim = FDTD(None, None, grid.shape, grid.spacing, blocks=(circle, override), sources=())
+        p = sim.pml
+        x = (np.arange(10) + 0.5) * 0.01
+        y = (np.arange(10) + 0.5) * 0.02
+        expected = np.hypot(x[:, None] - circle.center[0],
+                            y[None, :] - circle.center[1]) <= circle.radius
+        actual = sim.material[0][p:p+10, p:p+10, p+2] / EPSILON0
+        np.testing.assert_array_equal(np.isclose(actual, 4), expected)
+        self.assertAlmostEqual(float(sim.material[0][p+4, p+4, p+3]) / EPSILON0, 3, places=5)
+        self.assertAlmostEqual(float(sim.material[0][p+4, p+4, p+5]) / EPSILON0, 1, places=5)
+        reverse = FDTD(None, None, grid.shape, grid.spacing, blocks=(override, circle), sources=())
+        self.assertAlmostEqual(float(reverse.material[0][p+4, p+4, p+3]) / EPSILON0, 4, places=5)
+        boundary = MaterialCircle((2.5, 2.5), 1, 1, 3, 4, 1, 0)
+        unit_grid = fdtd_ui.Grid((6, 6, 6), (1, 1, 1))
+        fdtd_ui.validate_block(boundary, unit_grid)
+        boundary_sim = FDTD(None, None, unit_grid.shape, unit_grid.spacing, blocks=(boundary,), sources=())
+        p2 = boundary_sim.pml
+        disk = boundary_sim.material[0][p2:p2+6, p2:p2+6, p2+1] / EPSILON0
+        self.assertEqual(np.count_nonzero(np.isclose(disk, 4)), 5)
+        self.assertTrue(np.isclose(disk[3, 2], 4))
+        self.assertTrue(np.isclose(disk[2, 3], 4))
+        for invalid in (
+            MaterialCircle((0.045, 0.09), 0, 0.02, 0.05, 4, 1, 0),
+            MaterialCircle((0.005, 0.09), 0.03, 0.02, 0.05, 4, 1, 0),
+            MaterialCircle((0.04, 0.08), 0.001, 0.02, 0.05, 4, 1, 0),
+        ):
+            with self.subTest(circle=invalid):
+                with self.assertRaises(ValueError):
+                    fdtd_ui.validate_block(invalid, grid)
+                with self.assertRaises(ValueError):
+                    FDTD(None, None, grid.shape, grid.spacing, blocks=(invalid,), sources=())
+
     def test_custom_grid_validation_scene_and_simulation(self):
         grid = fdtd_ui.grid_from_extents((0.24, 0.16, 0.18), (0.02, 0.02, 0.03))
         self.assertEqual(grid.shape, (12, 8, 6))
@@ -157,6 +201,70 @@ class SceneTests(unittest.TestCase):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_circle_two_click_preview_edit_and_cancel(self):
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            root.update()
+            canvas = editor.canvas
+            left, top, width, height = editor.bounds()
+
+            def pixel(x, y):
+                return int(left + x * width), int(top + (1 - y) * height)
+
+            def click(x, y):
+                px, py = pixel(x, y)
+                canvas.event_generate("<ButtonPress-1>", x=px, y=py)
+                canvas.event_generate("<ButtonRelease-1>", x=px, y=py)
+                root.update()
+
+            editor.tool.set("Circle")
+            click(0.5, 0.5)
+            self.assertEqual(editor.objects, [])
+            px, py = pixel(0.6, 0.5)
+            canvas.event_generate("<Motion>", x=px, y=py)
+            self.assertTrue(canvas.find_withtag("drag_preview"))
+            click(0.6, 0.5)
+            self.assertEqual(len(editor.objects), 1)
+            kind, circle = editor.objects[0]
+            self.assertEqual(kind, "Circle")
+            self.assertIsInstance(circle, MaterialCircle)
+            self.assertAlmostEqual(circle.radius, 0.1, delta=0.005)
+            editor.values["radius"].set("0.15")
+            editor.apply_selected()
+            self.assertEqual(editor.objects[0][1].radius, 0.15)
+            editor.material_choice.set("Water")
+            editor.choose_material()
+            editor.assign_material()
+            self.assertEqual(editor.objects[0][1].epsilon_r, 80)
+            editor.objects.extend([("Source", Point((0.5, 0.5, 0.25), "Ex")),
+                                   ("Detector", Point((0.5, 0.5, 0.25), "Ex"))])
+            editor.steps.set("3")
+            with patch.object(fdtd_ui, "simulate", side_effect=ValueError("test run")) as simulate:
+                editor.start()
+                editor.worker.join(timeout=10)
+                self.assertFalse(editor.worker.is_alive())
+                self.assertEqual(simulate.call_args.args[1], (editor.objects[0][1],))
+                self.assertEqual(editor.messages.get_nowait()[0], "error")
+            editor.objects = editor.objects[:1]
+            editor.tool.set("Select")
+            click(0.5, 0.5)
+            self.assertEqual(editor.selected, 0)
+            editor.tool.set("Circle")
+            click(0.3, 0.3)
+            editor.tool.set("Block")
+            editor.tool.set("Circle")
+            click(0.4, 0.4)
+            self.assertEqual(len(editor.objects), 1)
+            with patch("fdtd_ui.messagebox.showerror") as error:
+                click(0.4, 0.4)
+                error.assert_called_once()
+            self.assertEqual(len(editor.objects), 1)
+        finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
+            root.destroy()
+
     def test_detector_plot_time_gain(self):
         from matplotlib.figure import Figure
 

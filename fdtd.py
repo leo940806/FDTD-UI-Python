@@ -53,6 +53,34 @@ class MaterialBlock:
 
 
 @dataclass(frozen=True)
+class MaterialCircle:
+    """Circular XY cross-section extruded between z bounds, in metres."""
+    center: tuple[float, float]
+    radius: float
+    z0: float
+    z1: float
+    epsilon_r: float
+    mu_r: float
+    conductivity: float
+
+    @property
+    def lower(self) -> tuple[float, float, float]:
+        return (self.center[0] - self.radius, self.center[1] - self.radius, self.z0)
+
+    @property
+    def upper(self) -> tuple[float, float, float]:
+        return (self.center[0] + self.radius, self.center[1] + self.radius, self.z1)
+
+
+def circle_mask(block: MaterialCircle, shape: tuple[int, int, int],
+                spacing: tuple[float, float, float],
+                x_slice: slice, y_slice: slice) -> np.ndarray:
+    x = (np.arange(shape[0])[x_slice] + 0.5) * spacing[0] - block.center[0]
+    y = (np.arange(shape[1])[y_slice] + 0.5) * spacing[1] - block.center[1]
+    return np.hypot(x[:, None], y[None, :]) <= block.radius
+
+
+@dataclass(frozen=True)
 class Point:
     """Physical coordinates in metres and the field component."""
     position: tuple[float, float, float]
@@ -94,7 +122,7 @@ class FDTD:
         pml_fraction: float = 0.5,
         fr4_thickness: int = 6,
         *,
-        blocks: tuple[MaterialBlock, ...] = (),
+        blocks: tuple[MaterialBlock | MaterialCircle, ...] = (),
         sources: tuple[Point, ...] | None = None,
     ) -> None:
         self.nx_inner, self.ny_inner, self.nz_inner = inner_shape
@@ -191,6 +219,10 @@ class FDTD:
                     raise ValueError("Two sources cannot occupy the same field component and cell.")
                 self.point_sources.append((component, index))
         for block in blocks:
+            if isinstance(block, MaterialCircle):
+                if (len(block.center) != 2 or not math.isfinite(block.radius)
+                        or block.radius <= 0):
+                    raise ValueError("Circle requires a finite positive radius and two center coordinates.")
             if len(block.lower) != 3 or len(block.upper) != 3:
                 raise ValueError("Block bounds must have three coordinates.")
             values = (*block.lower, *block.upper, block.epsilon_r, block.mu_r, block.conductivity)
@@ -202,20 +234,35 @@ class FDTD:
             if block.conductivity < 0:
                 raise ValueError("Block conductivity cannot be negative.")
             slices = []
-            for lower, upper, n, d in zip(block.lower, block.upper, inner_shape, spacing):
+            for axis, (lower, upper, n, d) in enumerate(zip(block.lower, block.upper, inner_shape, spacing)):
                 if not 0 <= lower < upper <= n * d:
                     raise ValueError("Block bounds must lie inside the physical domain.")
-                cells = np.flatnonzero(((np.arange(n) + 0.5) * d >= lower)
-                                       & ((np.arange(n) + 0.5) * d < upper))
+                centers = (np.arange(n) + 0.5) * d
+                within_upper = centers <= upper if isinstance(block, MaterialCircle) and axis < 2 else centers < upper
+                cells = np.flatnonzero((centers >= lower) & within_upper)
                 if not cells.size:
                     raise ValueError("Block must contain at least one cell center in each dimension.")
                 slices.append(slice(p + int(cells[0]), p + int(cells[-1]) + 1))
             region = tuple(slices)
+            mask = None
+            if isinstance(block, MaterialCircle):
+                mask = circle_mask(block, inner_shape, spacing,
+                                   slice(slices[0].start - p, slices[0].stop - p),
+                                   slice(slices[1].start - p, slices[1].stop - p))
+                if not np.any(mask):
+                    raise ValueError("Circle must contain at least one XY cell center.")
             with np.errstate(over="raise", invalid="raise"):
-                epsilon[region] = block.epsilon_r * EPSILON0
-                mu[region] = block.mu_r * MU0
-                sigma_mat[region] = block.conductivity
-            if np.any(epsilon[region] <= 0) or np.any(mu[region] <= 0):
+                if mask is None:
+                    epsilon[region] = block.epsilon_r * EPSILON0
+                    mu[region] = block.mu_r * MU0
+                    sigma_mat[region] = block.conductivity
+                else:
+                    epsilon[region][mask] = block.epsilon_r * EPSILON0
+                    mu[region][mask] = block.mu_r * MU0
+                    sigma_mat[region][mask] = block.conductivity
+            assigned_epsilon = epsilon[region] if mask is None else epsilon[region][mask]
+            assigned_mu = mu[region] if mask is None else mu[region][mask]
+            if np.any(assigned_epsilon <= 0) or np.any(assigned_mu <= 0):
                 raise ValueError("Block material properties are too small for the solver's float32 precision.")
         self.source_z = top_last - 1
         self.time_index = 1

@@ -1,10 +1,11 @@
 """Desktop FDTD editor. Run with ``python fdtd_ui.py``.
 
-Draw XY rectangles, set their z bounds and material properties, and place
+Draw XY rectangles or circles, set their z bounds and material properties, and place
 multiple point sources and detectors. Coordinates are physical metres in the
 unpadded domain. Points map to the containing cell; blocks include cell centres
 in their half-open bounds. Later blocks override earlier blocks and PCB material.
-Choose Empty or PCB, then select Block and drag in the XY view. Choose Source
+Choose Empty or PCB, then select Block and drag in the XY view, or select Circle
+and click its centre and radius. Choose Source
 or Detector and click to place points. The property panel sets z and field
 components; select an object in the list to edit or delete it. Update view z to
 inspect a different XY cross-section. Run plots each detector in a new window.
@@ -52,7 +53,7 @@ from tkinter import filedialog, messagebox, ttk
 import numpy as np
 from PIL import Image, ImageTk
 
-from fdtd import (BITMAP_DIR, COURANT, EPSILON0, FDTD, MaterialBlock, Point,
+from fdtd import (BITMAP_DIR, COURANT, EPSILON0, FDTD, MaterialBlock, MaterialCircle, Point,
                   SliceRecorder, cell_index, read_bitmap, show_slice_data)
 
 
@@ -121,7 +122,10 @@ def validate_point(point: Point, grid: Grid = Grid()) -> None:
         raise ValueError("Choose a valid field component.")
 
 
-def validate_block(block: MaterialBlock, grid: Grid = Grid()) -> None:
+def validate_block(block: MaterialBlock | MaterialCircle, grid: Grid = Grid()) -> None:
+    if isinstance(block, MaterialCircle):
+        if len(block.center) != 2 or not math.isfinite(block.radius) or block.radius <= 0:
+            raise ValueError("Circle requires a finite positive radius and two centre coordinates.")
     if len(block.lower) != 3 or len(block.upper) != 3:
         raise ValueError("Block bounds must have three coordinates.")
     if not all(math.isfinite(v) for v in (*block.lower, *block.upper, block.epsilon_r,
@@ -129,10 +133,17 @@ def validate_block(block: MaterialBlock, grid: Grid = Grid()) -> None:
         raise ValueError("Block bounds and material properties must be finite.")
     if not all(0 <= a < b <= size for a, b, size in zip(block.lower, block.upper, grid.size)):
         raise ValueError("Block lower bounds must be below upper bounds within the domain.")
-    for a, b, n, d in zip(block.lower, block.upper, grid.shape, grid.spacing):
+    for axis, (a, b, n, d) in enumerate(zip(block.lower, block.upper, grid.shape, grid.spacing)):
         first = max(0, math.floor(a / d - 0.5))
-        if not any(a <= (i + 0.5) * d < b for i in (first, first + 1) if i < n):
+        if not any(a <= (i + 0.5) * d and
+                   ((i + 0.5) * d <= b if isinstance(block, MaterialCircle) and axis < 2
+                    else (i + 0.5) * d < b) for i in (first, first + 1) if i < n):
             raise ValueError("Block must contain at least one cell centre in each dimension.")
+    if isinstance(block, MaterialCircle):
+        nearest = [min(n - 1, max(0, round(c / d - 0.5)))
+                   for c, n, d in zip(block.center, grid.shape, grid.spacing)]
+        if math.hypot(*((i + 0.5) * d - c for i, d, c in zip(nearest, grid.spacing, block.center))) > block.radius:
+            raise ValueError("Circle must contain at least one XY cell centre.")
     if block.epsilon_r <= 0 or block.mu_r <= 0 or block.epsilon_r * block.mu_r < COURANT**2:
         raise ValueError("Require positive epsilon_r and mu_r with epsilon_r * mu_r >= 0.64 for the timestep.")
     if block.conductivity < 0:
@@ -153,14 +164,14 @@ def validate_slices(settings: SliceSettings, grid: Grid = Grid()) -> None:
         cell_index(position, grid.shape[axis], grid.spacing[axis])
 
 
-def scene_data(mode: str, objects: list[tuple[str, MaterialBlock | Point]], nt: int,
+def scene_data(mode: str, objects: list[tuple[str, MaterialBlock | MaterialCircle | Point]], nt: int,
                view_z: float, slices: SliceSettings, grid: Grid = Grid()) -> dict:
     return {"version": 1, "mode": mode, "grid_shape": grid.shape, "spacing_m": grid.spacing,
             "time_samples": nt, "view_z_m": view_z, "animation": asdict(slices),
             "objects": [{"kind": kind, "properties": asdict(obj)} for kind, obj in objects]}
 
 
-def parse_scene(data: object) -> tuple[str, list[tuple[str, MaterialBlock | Point]], int, float, SliceSettings, Grid]:
+def parse_scene(data: object) -> tuple[str, list[tuple[str, MaterialBlock | MaterialCircle | Point]], int, float, SliceSettings, Grid]:
     try:
         if not isinstance(data, dict) or data["version"] != 1:
             raise ValueError("Unsupported scene format or version.")
@@ -193,6 +204,11 @@ def parse_scene(data: object) -> tuple[str, list[tuple[str, MaterialBlock | Poin
                                     tuple(float(v) for v in props["upper"]),
                                     float(props["epsilon_r"]), float(props["mu_r"]), float(props["conductivity"]))
                 validate_block(obj, grid)
+            elif kind == "Circle":
+                obj = MaterialCircle(tuple(float(v) for v in props["center"]),
+                                     float(props["radius"]), float(props["z0"]), float(props["z1"]),
+                                     float(props["epsilon_r"]), float(props["mu_r"]), float(props["conductivity"]))
+                validate_block(obj, grid)
             elif kind in ("Source", "Detector"):
                 obj = Point(tuple(float(v) for v in props["position"]), props["component"])
                 validate_point(obj, grid)
@@ -204,7 +220,7 @@ def parse_scene(data: object) -> tuple[str, list[tuple[str, MaterialBlock | Poin
         raise ValueError(f"Malformed scene: {exc}") from exc
 
 
-def build_simulation(mode: str, blocks: tuple[MaterialBlock, ...],
+def build_simulation(mode: str, blocks: tuple[MaterialBlock | MaterialCircle, ...],
                      sources: tuple[Point, ...], grid: Grid = Grid()) -> FDTD:
     validate_mode_grid(mode, grid)
     if mode == "PCB":
@@ -217,7 +233,7 @@ def build_simulation(mode: str, blocks: tuple[MaterialBlock, ...],
     return FDTD(substrate, layout, grid.shape, grid.spacing, blocks=blocks, sources=sources)
 
 
-def simulate(mode: str, blocks: tuple[MaterialBlock, ...], sources: tuple[Point, ...],
+def simulate(mode: str, blocks: tuple[MaterialBlock | MaterialCircle, ...], sources: tuple[Point, ...],
              detectors: tuple[Point, ...], nt: int, cancel: threading.Event,
              report, slices: SliceSettings | None = None, grid: Grid = Grid()
              ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray] | None]:
@@ -261,9 +277,10 @@ class Editor:
         self.root = root
         root.title("FDTD geometry editor")
         root.geometry("1220x780")
-        self.objects: list[tuple[str, MaterialBlock | Point]] = []
+        self.objects: list[tuple[str, MaterialBlock | MaterialCircle | Point]] = []
         self.selected: int | None = None
         self.drag_start: tuple[float, float] | None = None
+        self.circle_center: tuple[float, float] | None = None
         self.pcb_material: tuple[np.ndarray, np.ndarray] | None = None
         self.preview_image: ImageTk.PhotoImage | None = None
         self.messages: queue.Queue = queue.Queue()
@@ -277,6 +294,7 @@ class Editor:
 
         self.mode = tk.StringVar(value="Empty")
         self.tool = tk.StringVar(value="Select")
+        self.tool.trace_add("write", self.tool_changed)
         self.view_z = tk.StringVar(value="0.25")
         self.steps = tk.StringVar(value="300")
         self.animation_field = tk.StringVar(value="Ez")
@@ -287,7 +305,7 @@ class Editor:
         self.status = tk.StringVar(value="Choose a tool, then click or drag on the XY view.")
         defaults = {
             "x0": "0.20", "y0": "0.20", "x1": "0.40", "y1": "0.40",
-            "z0": "0.20", "z1": "0.30", "epsilon_r": "4.2",
+            "z0": "0.20", "z1": "0.30", "radius": "0.10", "epsilon_r": "4.2",
             "mu_r": "1", "conductivity": "0", "component": "Ex",
         }
         self.values = {name: tk.StringVar(value=value) for name, value in defaults.items()}
@@ -302,7 +320,7 @@ class Editor:
                             state="readonly", width=8)
         base.pack(side="left", padx=4)
         base.bind("<<ComboboxSelected>>", self.on_base)
-        for name in ("Select", "Block", "Source", "Detector"):
+        for name in ("Select", "Block", "Circle", "Source", "Detector"):
             ttk.Radiobutton(toolbar, text=name, variable=self.tool, value=name).pack(side="left", padx=4)
         ttk.Label(toolbar, text="View z (m):").pack(side="left", padx=(18, 3))
         view = ttk.Entry(toolbar, textvariable=self.view_z, width=8)
@@ -330,7 +348,7 @@ class Editor:
         self.apply_grid_button.grid(row=1, column=4, rowspan=2, padx=8)
         ttk.Label(grid_panel, textvariable=self.grid_summary).grid(row=1, column=5, rowspan=2, sticky="w")
         self.update_grid_summary()
-        ttk.Label(left, text="Drag a block; click to place points.").pack(anchor="w")
+        ttk.Label(left, text="Drag a block; click circle centre then radius; click to place points.").pack(anchor="w")
         animation_panel = ttk.LabelFrame(left, text="Wave animation (physical coordinates, metres)", padding=5)
         animation_panel.pack(side="bottom", fill="x")
         ttk.Label(animation_panel, text="Field").pack(side="left")
@@ -352,6 +370,7 @@ class Editor:
         self.canvas.bind("<Configure>", lambda _: self.draw())
         self.canvas.bind("<ButtonPress-1>", self.press)
         self.canvas.bind("<B1-Motion>", self.drag)
+        self.canvas.bind("<Motion>", self.circle_preview)
         self.canvas.bind("<ButtonRelease-1>", self.release)
 
         right = ttk.Frame(body, padding=(12, 0))
@@ -361,7 +380,8 @@ class Editor:
         form.pack(fill="x", pady=5)
         labels = [
             ("x0 / x", "x0"), ("y0 / y", "y0"), ("x1", "x1"), ("y1", "y1"),
-            ("z0 / z", "z0"), ("z1", "z1"), ("Relative permittivity", "epsilon_r"),
+            ("z0 / z", "z0"), ("z1", "z1"), ("Circle radius", "radius"),
+            ("Relative permittivity", "epsilon_r"),
             ("Relative permeability", "mu_r"), ("Conductivity (S/m)", "conductivity"),
             ("Field component", "component"),
         ]
@@ -403,7 +423,7 @@ class Editor:
         self.cancel_button.pack(side="left")
         ttk.Label(right, text="Gaussian: amplitude 10, center 50, FWHM 50 steps.\n"
                   "Points snap to the containing cell; PML is excluded.\n"
-                  "Block bounds include cell centres, upper bound excluded.",
+                  "Blocks use cell centres; circles include centres on their boundary.",
                   justify="left", wraplength=310).pack(anchor="w", pady=8)
         ttk.Label(root, textvariable=self.status, relief="sunken", anchor="w").pack(fill="x")
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -445,7 +465,7 @@ class Editor:
             validate_mode_grid(self.mode.get(), grid)
             for kind, obj in self.objects:
                 try:
-                    if isinstance(obj, MaterialBlock):
+                    if isinstance(obj, (MaterialBlock, MaterialCircle)):
                         validate_block(obj, grid)
                     else:
                         validate_point(obj, grid)
@@ -456,6 +476,7 @@ class Editor:
             return
         self.set_grid(grid)
         self.drag_start = None
+        self.circle_center = None
         self.draw()
         self.status.set("Grid applied. Check the view z and animation slice positions before running.")
 
@@ -474,7 +495,7 @@ class Editor:
             self.material_choice.set(name)
 
     def assign_material(self) -> None:
-        if self.selected is None or not isinstance(self.objects[self.selected][1], MaterialBlock):
+        if self.selected is None or not isinstance(self.objects[self.selected][1], (MaterialBlock, MaterialCircle)):
             messagebox.showerror("Assign material", "Select a block first.", parent=self.root)
             return
         kind, block = self.objects[self.selected]
@@ -490,17 +511,19 @@ class Editor:
         self.draw()
         self.status.set(f"Assigned {self.material_choice.get()} material to selected block.")
 
-    def object_from_form(self, kind: str) -> MaterialBlock | Point:
+    def object_from_form(self, kind: str) -> MaterialBlock | MaterialCircle | Point:
         x, y, z = (self.number(name) for name in ("x0", "y0", "z0"))
         if kind in ("Source", "Detector"):
             component = self.values["component"].get()
             point = Point((x, y, z), component)
             validate_point(point, self.grid)
             return point
-        upper = tuple(self.number(name) for name in ("x1", "y1", "z1"))
-        lower = (x, y, z)
         er, mur, sigma = (self.number(name) for name in ("epsilon_r", "mu_r", "conductivity"))
-        block = MaterialBlock(lower, upper, er, mur, sigma)
+        if kind == "Circle":
+            block = MaterialCircle((x, y), self.number("radius"), z, self.number("z1"), er, mur, sigma)
+        else:
+            upper = tuple(self.number(name) for name in ("x1", "y1", "z1"))
+            block = MaterialBlock((x, y, z), upper, er, mur, sigma)
         validate_block(block, self.grid)
         return block
 
@@ -556,6 +579,8 @@ class Editor:
         self.mode.set(mode)
         self.objects = objects
         self.selected = None
+        self.circle_center = None
+        self.drag_start = None
         self.steps.set(str(nt))
         self.view_z.set(str(view_z))
         self.animation_field.set(settings.field)
@@ -593,16 +618,21 @@ class Editor:
         else:
             self.status.set(f"Saved last run slices: {path}")
 
-    def set_form(self, obj: MaterialBlock | Point) -> None:
+    def set_form(self, obj: MaterialBlock | MaterialCircle | Point) -> None:
         if isinstance(obj, Point):
             for name, value in zip(("x0", "y0", "z0"), obj.position):
                 self.values[name].set(f"{value:.6g}")
             self.values["component"].set(obj.component)
         else:
-            for name, value in zip(("x0", "y0", "z0"), obj.lower):
-                self.values[name].set(f"{value:.6g}")
-            for name, value in zip(("x1", "y1", "z1"), obj.upper):
-                self.values[name].set(f"{value:.6g}")
+            if isinstance(obj, MaterialCircle):
+                for name, value in zip(("x0", "y0", "z0", "z1", "radius"),
+                                       (*obj.center, obj.z0, obj.z1, obj.radius)):
+                    self.values[name].set(f"{value:.8g}")
+            else:
+                for name, value in zip(("x0", "y0", "z0"), obj.lower):
+                    self.values[name].set(f"{value:.6g}")
+                for name, value in zip(("x1", "y1", "z1"), obj.upper):
+                    self.values[name].set(f"{value:.6g}")
             for name, value in (("epsilon_r", obj.epsilon_r), ("mu_r", obj.mu_r),
                                 ("conductivity", obj.conductivity)):
                 self.values[name].set(str(value))
@@ -613,7 +643,7 @@ class Editor:
     def add_using_form(self) -> None:
         kind = self.tool.get()
         if kind == "Select":
-            messagebox.showerror("Add object", "Choose Block, Source, or Detector first.", parent=self.root)
+            messagebox.showerror("Add object", "Choose Block, Circle, Source, or Detector first.", parent=self.root)
             return
         try:
             obj = self.object_from_form(kind)
@@ -622,6 +652,10 @@ class Editor:
             return
         self.objects.append((kind, obj))
         self.selected = len(self.objects) - 1
+        if kind == "Circle":
+            self.circle_center = None
+            self.canvas.delete("drag_preview")
+            self.status.set("Circle added. Click a centre to add another.")
         self.update_list()
         self.draw()
 
@@ -651,6 +685,8 @@ class Editor:
         for i, (kind, obj) in enumerate(self.objects):
             if isinstance(obj, Point):
                 text = f"{kind} {obj.component} {tuple(round(v, 4) for v in obj.position)}"
+            elif isinstance(obj, MaterialCircle):
+                text = f"Circle {tuple(round(v, 3) for v in obj.center)} r={obj.radius:.3g}"
             else:
                 text = f"Block {tuple(round(v, 3) for v in obj.lower)} - {tuple(round(v, 3) for v in obj.upper)}"
             self.listbox.insert("end", f"{i + 1}. {text}")
@@ -702,6 +738,28 @@ class Editor:
         return ((event.x - left) / width * self.grid.size[0],
                 (top + height - event.y) / height * self.grid.size[1])
 
+    def tool_changed(self, *_: object) -> None:
+        self.circle_center = None
+        self.drag_start = None
+        if hasattr(self, "canvas"):
+            self.canvas.delete("drag_preview")
+
+    def circle_preview(self, event) -> None:
+        if self.tool.get() != "Circle" or self.circle_center is None:
+            return
+        self.canvas.delete("drag_preview")
+        xy = self.xy_at(event)
+        if xy is None:
+            return
+        left, top, width, height = self.bounds()
+        cx, cy = self.circle_center
+        radius = math.hypot(xy[0] - cx, xy[1] - cy)
+        x = left + cx / self.grid.size[0] * width
+        y = top + (1 - cy / self.grid.size[1]) * height
+        rx, ry = radius * width / self.grid.size[0], radius * height / self.grid.size[1]
+        self.canvas.create_oval(x - rx, y - ry, x + rx, y + ry, outline="#111111",
+                                dash=(4, 2), tags="drag_preview")
+
     def press(self, event) -> None:
         self.drag_start = self.xy_at(event)
 
@@ -733,6 +791,8 @@ class Editor:
                 if isinstance(obj, Point):
                     hit = math.hypot((xy[0] - obj.position[0]) * width / self.grid.size[0],
                                      (xy[1] - obj.position[1]) * height / self.grid.size[1]) < 10
+                elif isinstance(obj, MaterialCircle):
+                    hit = math.hypot(xy[0] - obj.center[0], xy[1] - obj.center[1]) <= obj.radius
                 else:
                     hit = obj.lower[0] <= xy[0] <= obj.upper[0] and obj.lower[1] <= xy[1] <= obj.upper[1]
                 if hit:
@@ -745,7 +805,18 @@ class Editor:
             self.update_list()
             self.draw()
             return
-        if kind == "Block":
+        if kind == "Circle":
+            if self.circle_center is None:
+                self.circle_center = xy
+                self.status.set("Circle centre selected; click a point on its radius.")
+                return
+            center = self.circle_center
+            self.circle_center = None
+            self.status.set("Click a centre to add a circle.")
+            for name, value in zip(("x0", "y0", "radius"),
+                                   (*center, math.hypot(xy[0] - center[0], xy[1] - center[1]))):
+                self.values[name].set(f"{value:.8g}")
+        elif kind == "Block":
             x0, x1 = sorted((start[0], xy[0]))
             y0, y1 = sorted((start[1], xy[1]))
             for name, value in zip(("x0", "y0", "x1", "y1"), (x0, y0, x1, y1)):
@@ -781,7 +852,7 @@ class Editor:
             self.canvas.create_image(left, top, image=self.preview_image, anchor="nw")
         for i, (kind, obj) in enumerate(self.objects):
             selected = i == self.selected
-            if isinstance(obj, MaterialBlock):
+            if isinstance(obj, (MaterialBlock, MaterialCircle)):
                 # Preview the actual cell-centre inclusion used by the solver.
                 k = cell_index(z, shape[2], spacing[2])
                 if not obj.lower[2] <= (k + 0.5) * spacing[2] < obj.upper[2]:
@@ -793,8 +864,9 @@ class Editor:
                 color = "#969fff" if obj.conductivity > 1e4 else "#ffc3c3"
                 if obj.epsilon_r == 1 and obj.conductivity == 0:
                     color = "#ffffff"
-                self.canvas.create_rectangle(x0, y0, x1, y1, fill=color,
-                                             outline="black" if selected else "#777777", width=3 if selected else 1)
+                create_shape = self.canvas.create_oval if isinstance(obj, MaterialCircle) else self.canvas.create_rectangle
+                create_shape(x0, y0, x1, y1, fill=color,
+                             outline="black" if selected else "#777777", width=3 if selected else 1)
             else:
                 x = left + obj.position[0] / size[0] * width
                 y = top + (1 - obj.position[1] / size[1]) * height
@@ -814,7 +886,8 @@ class Editor:
             nt = int(self.steps.get())
             if nt < 3:
                 raise ValueError("Time samples must be at least 3.")
-            blocks = tuple(obj for kind, obj in self.objects if kind == "Block" and isinstance(obj, MaterialBlock))
+            blocks = tuple(obj for kind, obj in self.objects if kind in ("Block", "Circle")
+                           and isinstance(obj, (MaterialBlock, MaterialCircle)))
             sources = tuple(obj for kind, obj in self.objects if kind == "Source" and isinstance(obj, Point))
             detectors = tuple(obj for kind, obj in self.objects if kind == "Detector" and isinstance(obj, Point))
             if not sources or not detectors:
