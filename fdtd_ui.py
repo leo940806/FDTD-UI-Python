@@ -5,10 +5,11 @@ multiple point sources and detectors. Coordinates are physical metres in the
 unpadded domain. Points map to the containing cell; blocks include cell centres
 in their half-open bounds. Later blocks override earlier blocks and PCB material.
 Choose Empty or PCB, then select Block and drag in the XY view, or select Circle
-and click its centre and radius. Choose Source
-or Detector and click to place points. The property panel sets z and field
+and click its centre and radius. Choose Source, Detector, or Source & Detector
+and click to place points. The property panel sets z and field
 components; select an object in the list to edit or delete it. Update view z to
-inspect a different XY cross-section. Run plots each detector in a new window.
+inspect a different XY cross-section. Open 3D View to inspect the ideal scene
+geometry; drawing and editing remain in the XY view. Run plots each detector in a new window.
 Detector plots show signed field values. Their time-gain controls multiply
 samples after the selected start time by 10**(rate * elapsed_ns / 20), where
 rate is in dB/ns. A zero rate restores the original signal. This display-only
@@ -25,6 +26,7 @@ Choose an animation field and XY/XZ/YZ coordinates, then Run. The resulting
 animation uses the selected scene; Save Slices writes a replayable NPZ file.
 The animation opens paused; drag its time slider or press Play.
 Play Last and Save Slices use the last completed run, even after scene edits.
+Plot Detector reopens the detector plot from the last completed run.
 Recordings remain in memory until saved and can be reopened with
 ``python fdtd.py --play <file.npz>``.
 Save Scene and Open Scene store and restore geometry and run settings as JSON.
@@ -34,13 +36,14 @@ Each maximum must be an integer multiple of its spacing. PML is added outside
 the domain. PCB mode requires the original 100 x 100 x 50, 0.01 m grid.
 Scenes use current solver defaults, including Courant factor 0.8 and PML profile;
 these defaults are not stored in the scene JSON.
-All sources use the solver's hard Gaussian pulse (10, centre 50, FWHM 50 steps).
+All sources add successive changes of a Gaussian (10, centre 50, FWHM 50 steps).
 Field components use the existing solver's indexed, staggered-grid convention.
 """
 
 from __future__ import annotations
 
 import math
+import hashlib
 import json
 import queue
 import threading
@@ -53,7 +56,7 @@ from tkinter import filedialog, messagebox, ttk
 import numpy as np
 from PIL import Image, ImageTk
 
-from fdtd import (BITMAP_DIR, COURANT, EPSILON0, FDTD, MaterialBlock, MaterialCircle, Point,
+from fdtd import (BITMAP_DIR, COURANT, EPSILON0, SOURCE_MODEL, FDTD, MaterialBlock, MaterialCircle, Point,
                   SliceRecorder, cell_index, read_bitmap, show_slice_data)
 
 
@@ -209,7 +212,7 @@ def parse_scene(data: object) -> tuple[str, list[tuple[str, MaterialBlock | Mate
                                      float(props["radius"]), float(props["z0"]), float(props["z1"]),
                                      float(props["epsilon_r"]), float(props["mu_r"]), float(props["conductivity"]))
                 validate_block(obj, grid)
-            elif kind in ("Source", "Detector"):
+            elif kind in ("Source", "Detector", "Source & Detector"):
                 obj = Point(tuple(float(v) for v in props["position"]), props["component"])
                 validate_point(obj, grid)
             else:
@@ -254,7 +257,7 @@ def simulate(mode: str, blocks: tuple[MaterialBlock | MaterialCircle, ...], sour
         recorder.capture(1)
     signal = np.zeros((len(detectors), nt - 1), dtype=np.float32)
     signal[:, 0] = [getattr(simulation, name)[index] for name, index in positions]
-    with np.errstate(over="raise", invalid="raise", divide="raise"):
+    with simulation.parallel_updates(), np.errstate(over="raise", invalid="raise", divide="raise"):
         for t in range(2, nt):
             if cancel.is_set():
                 raise InterruptedError("Simulation cancelled.")
@@ -272,6 +275,42 @@ def simulate(mode: str, blocks: tuple[MaterialBlock | MaterialCircle, ...], sour
     )
 
 
+def reference_metadata(mode: str, grid: Grid, sources: tuple[Point, ...],
+                       detectors: tuple[Point, ...], nt: int) -> dict:
+    bitmaps = {}
+    if mode == "PCB":
+        for name in ("substrate_100x100.bmp", "LP1_100x100.bmp"):
+            bitmaps[name] = hashlib.sha256((BITMAP_DIR / name).read_bytes()).hexdigest()
+    return {"version": 1, "source_model": SOURCE_MODEL, "courant": COURANT,
+            "mode": mode, "grid_shape": list(grid.shape), "spacing_m": list(grid.spacing),
+            "sources": [{"position": list(p.position), "component": p.component} for p in sources],
+            "detectors": [{"position": list(p.position), "component": p.component} for p in detectors],
+            "time_samples": nt,
+            "pcb_sha256": bitmaps}
+
+
+def load_reference(path: str) -> tuple[dict, np.ndarray, np.ndarray]:
+    try:
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+        metadata = data["metadata"]
+        if not isinstance(metadata, dict) or metadata.get("version") != 1:
+            raise ValueError("Unsupported reference format.")
+        times = np.asarray(data["times_s"], dtype=np.float64)
+        signals = np.asarray(data["signals"], dtype=np.float64)
+        nt = metadata["time_samples"]
+        detectors = metadata["detectors"]
+        if (not isinstance(nt, int) or isinstance(nt, bool) or nt < 3
+                or not isinstance(detectors, list) or not detectors
+                or times.shape != (nt - 1,) or signals.shape != (len(detectors), nt - 1)
+                or not np.all(np.isfinite(times)) or not np.all(np.isfinite(signals))
+                or not np.all(np.diff(times) > 0)):
+            raise ValueError("Invalid reference signal dimensions or values.")
+        return metadata, times, signals
+    except (KeyError, TypeError, OverflowError) as exc:
+        raise ValueError(f"Malformed reference: {exc}") from exc
+
+
 class Editor:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -283,10 +322,15 @@ class Editor:
         self.circle_center: tuple[float, float] | None = None
         self.pcb_material: tuple[np.ndarray, np.ndarray] | None = None
         self.preview_image: ImageTk.PhotoImage | None = None
+        self.viewer_3d = None
+        self.viewer_3d_state = None
         self.messages: queue.Queue = queue.Queue()
         self.cancel = threading.Event()
         self.worker: threading.Thread | None = None
         self.slice_data: dict[str, np.ndarray] | None = None
+        self.last_detector_plot: tuple[np.ndarray, np.ndarray, tuple[Point, ...], bool] | None = None
+        self.last_reference_data = None
+        self.reference_data = None
         self.grid = Grid()
         self.grid_extents = [tk.StringVar(value=str(v)) for v in self.grid.size]
         self.grid_spacing = [tk.StringVar(value=str(v)) for v in self.grid.spacing]
@@ -297,6 +341,8 @@ class Editor:
         self.tool.trace_add("write", self.tool_changed)
         self.view_z = tk.StringVar(value="0.25")
         self.steps = tk.StringVar(value="300")
+        self.use_reference = tk.BooleanVar(value=False)
+        self.reference_name = tk.StringVar(value="No reference selected")
         self.animation_field = tk.StringVar(value="Ez")
         self.slice_interval = tk.StringVar(value="5")
         self.slice_enabled = {p: tk.BooleanVar(value=True) for p in ("xy", "xz", "yz")}
@@ -320,7 +366,7 @@ class Editor:
                             state="readonly", width=8)
         base.pack(side="left", padx=4)
         base.bind("<<ComboboxSelected>>", self.on_base)
-        for name in ("Select", "Block", "Circle", "Source", "Detector"):
+        for name in ("Select", "Block", "Circle", "Source", "Detector", "Source & Detector"):
             ttk.Radiobutton(toolbar, text=name, variable=self.tool, value=name).pack(side="left", padx=4)
         ttk.Label(toolbar, text="View z (m):").pack(side="left", padx=(18, 3))
         view = ttk.Entry(toolbar, textvariable=self.view_z, width=8)
@@ -348,7 +394,13 @@ class Editor:
         self.apply_grid_button.grid(row=1, column=4, rowspan=2, padx=8)
         ttk.Label(grid_panel, textvariable=self.grid_summary).grid(row=1, column=5, rowspan=2, sticky="w")
         self.update_grid_summary()
-        ttk.Label(left, text="Drag a block; click circle centre then radius; click to place points.").pack(anchor="w")
+        view_controls = ttk.Frame(left)
+        view_controls.pack(fill="x")
+        ttk.Label(view_controls, text="Drag a block; click circle centre then radius; click to place points.").pack(side="left")
+        ttk.Button(view_controls, text="3D View", command=self.open_3d_view).pack(side="right")
+        self.plot_detector_button = ttk.Button(view_controls, text="Plot Detector",
+                                               command=self.plot_detector, state="disabled")
+        self.plot_detector_button.pack(side="right", padx=4)
         animation_panel = ttk.LabelFrame(left, text="Wave animation (physical coordinates, metres)", padding=5)
         animation_panel.pack(side="bottom", fill="x")
         ttk.Label(animation_panel, text="Field").pack(side="left")
@@ -410,7 +462,7 @@ class Editor:
         ttk.Button(right, text="Apply to selected object", command=self.apply_selected).pack(fill="x", pady=2)
         ttk.Button(right, text="Delete selected object", command=self.delete_selected).pack(fill="x", pady=2)
         ttk.Label(right, text="Objects (later blocks override earlier blocks)").pack(anchor="w", pady=(8, 2))
-        self.listbox = tk.Listbox(right, height=8, width=38, exportselection=False)
+        self.listbox = tk.Listbox(right, height=4, width=38, exportselection=False)
         self.listbox.pack(fill="both", expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.select_list)
         row = ttk.Frame(right)
@@ -421,7 +473,15 @@ class Editor:
         self.run_button.pack(side="left", padx=4)
         self.cancel_button = ttk.Button(row, text="Cancel", command=self.cancel.set, state="disabled")
         self.cancel_button.pack(side="left")
-        ttk.Label(right, text="Gaussian: amplitude 10, center 50, FWHM 50 steps.\n"
+        reference_row = ttk.Frame(right)
+        reference_row.pack(fill="x")
+        self.save_reference_button = ttk.Button(reference_row, text="Save as Reference",
+                                                command=self.save_reference, state="disabled")
+        self.save_reference_button.pack(side="left")
+        ttk.Button(reference_row, text="Open Reference", command=self.open_reference).pack(side="left", padx=4)
+        ttk.Checkbutton(right, text="Subtract selected reference", variable=self.use_reference).pack(anchor="w")
+        ttk.Label(right, textvariable=self.reference_name, wraplength=310).pack(anchor="w")
+        ttk.Label(right, text="Soft Gaussian: 10, center 50, FWHM 50 steps.\n"
                   "Points snap to the containing cell; PML is excluded.\n"
                   "Blocks use cell centres; circles include centres on their boundary.",
                   justify="left", wraplength=310).pack(anchor="w", pady=8)
@@ -513,7 +573,7 @@ class Editor:
 
     def object_from_form(self, kind: str) -> MaterialBlock | MaterialCircle | Point:
         x, y, z = (self.number(name) for name in ("x0", "y0", "z0"))
-        if kind in ("Source", "Detector"):
+        if kind in ("Source", "Detector", "Source & Detector"):
             component = self.values["component"].get()
             point = Point((x, y, z), component)
             validate_point(point, self.grid)
@@ -602,6 +662,13 @@ class Editor:
         except (ValueError, RuntimeError) as exc:
             messagebox.showerror("Cannot play slices", str(exc), parent=self.root)
 
+    def plot_detector(self) -> None:
+        if self.last_detector_plot is None:
+            messagebox.showerror("No detector data", "Run a simulation first.", parent=self.root)
+            return
+        times, signals, detectors, difference = self.last_detector_plot
+        self.show_results(times, signals, detectors, difference=difference)
+
     def save_slices(self) -> None:
         if self.slice_data is None:
             messagebox.showerror("No recording", "Run a simulation first.", parent=self.root)
@@ -617,6 +684,38 @@ class Editor:
             messagebox.showerror("Cannot save slices", str(exc), parent=self.root)
         else:
             self.status.set(f"Saved last run slices: {path}")
+
+    def save_reference(self) -> None:
+        if self.last_reference_data is None:
+            messagebox.showerror("No reference", "Run a simulation first.", parent=self.root)
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".json",
+                                            filetypes=[("Reference JSON", "*.json")])
+        if not path:
+            return
+        metadata, times, signals = self.last_reference_data
+        try:
+            with open(path, "w", encoding="utf-8") as file:
+                json.dump({"metadata": metadata, "times_s": times.tolist(), "signals": signals.tolist()},
+                          file, allow_nan=False)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Cannot save reference", str(exc), parent=self.root)
+            return
+        self.status.set(f"Saved raw detector signals as reference: {path}")
+
+    def open_reference(self) -> None:
+        path = filedialog.askopenfilename(parent=self.root, filetypes=[("Reference JSON", "*.json")])
+        if not path:
+            return
+        try:
+            reference = load_reference(path)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Cannot open reference", str(exc), parent=self.root)
+            return
+        self.reference_data = reference
+        self.reference_name.set(f"Reference: {Path(path).name}")
+        self.use_reference.set(True)
+        self.status.set("Reference selected. Check that it represents the intended background.")
 
     def set_form(self, obj: MaterialBlock | MaterialCircle | Point) -> None:
         if isinstance(obj, Point):
@@ -643,7 +742,7 @@ class Editor:
     def add_using_form(self) -> None:
         kind = self.tool.get()
         if kind == "Select":
-            messagebox.showerror("Add object", "Choose Block, Circle, Source, or Detector first.", parent=self.root)
+            messagebox.showerror("Add object", "Choose a geometry or point tool first.", parent=self.root)
             return
         try:
             obj = self.object_from_form(kind)
@@ -826,7 +925,93 @@ class Editor:
             self.values["y0"].set(f"{min(xy[1], self.grid.size[1] - self.grid.spacing[1] / 2):.8g}")
         self.add_using_form()
 
+    def open_3d_view(self) -> None:
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+        from matplotlib.figure import Figure
+
+        if self.viewer_3d is not None:
+            self.viewer_3d[0].lift()
+            return
+        window = tk.Toplevel(self.root)
+        window.title("3D geometry view")
+        window.geometry("800x650")
+        ttk.Label(window, text="Drag to rotate; use the toolbar or mouse to zoom. Edit geometry in the XY view.").pack()
+        notice = ttk.Label(window, wraplength=760, justify="left")
+        notice.pack(fill="x", padx=8)
+        figure = Figure(figsize=(8, 6))
+        axes = figure.add_subplot(111, projection="3d")
+        canvas = FigureCanvasTkAgg(figure, master=window)
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        NavigationToolbar2Tk(canvas, window)
+        self.viewer_3d = (window, axes, canvas, notice)
+        self.viewer_3d_state = None
+
+        def close_viewer() -> None:
+            self.viewer_3d = None
+            self.viewer_3d_state = None
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close_viewer)
+        self.update_3d_view()
+
+    def update_3d_view(self) -> None:
+        if self.viewer_3d is None:
+            return
+        state = (self.grid, self.mode.get(), tuple(self.objects))
+        if state == self.viewer_3d_state:
+            return
+        from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+        _, axes, canvas, notice = self.viewer_3d
+        old_grid = self.viewer_3d_state[0] if self.viewer_3d_state is not None else None
+        limits = (axes.get_xlim3d(), axes.get_ylim3d(), axes.get_zlim3d()) if old_grid == self.grid else None
+        axes.clear()
+        size = self.grid.size
+        axes.set(xlabel="X (m)", ylabel="Y (m)", zlabel="Z (m)")
+        axes.set_box_aspect(size)
+        for i, (kind, obj) in enumerate(self.objects):
+            if isinstance(obj, Point):
+                color = {"Source": "#df6f00", "Detector": "#008455", "Source & Detector": "#7537a5"}[kind]
+                marker = {"Source": "o", "Detector": "^", "Source & Detector": "D"}[kind]
+                axes.plot(*([coordinate] for coordinate in obj.position), marker=marker,
+                          color=color, linestyle="none", markersize=7)
+                label = "SD" if kind == "Source & Detector" else kind[0]
+                axes.text(*obj.position, f" {label}{i+1} {obj.component}", color=color)
+                continue
+            color = "#969fff" if obj.conductivity > 1e4 else "#ffc3c3"
+            if obj.epsilon_r == 1 and obj.conductivity == 0:
+                color = "#dddddd"
+            x0, y0, z0 = obj.lower
+            x1, y1, z1 = obj.upper
+            if isinstance(obj, MaterialCircle):
+                angles = np.linspace(0, 2 * np.pi, 49)[:-1]
+                ring = [(obj.center[0] + obj.radius * math.cos(a),
+                         obj.center[1] + obj.radius * math.sin(a)) for a in angles]
+                bottom = [(x, y, z0) for x, y in ring]
+                top = [(x, y, z1) for x, y in ring]
+                faces = [bottom, top]
+                faces.extend([bottom[j], bottom[(j+1) % len(ring)],
+                              top[(j+1) % len(ring)], top[j]] for j in range(len(ring)))
+            else:
+                bottom = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)]
+                top = [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+                faces = [bottom, top]
+                faces.extend([bottom[j], bottom[(j+1) % 4], top[(j+1) % 4], top[j]] for j in range(4))
+            axes.add_collection3d(Poly3DCollection(faces, facecolors=color, edgecolors="#777777",
+                                                   linewidths=0.3, alpha=0.4))
+        if limits is None:
+            limits = tuple((0, extent) for extent in size)
+        axes.set_xlim3d(*limits[0])
+        axes.set_ylim3d(*limits[1])
+        axes.set_zlim3d(*limits[2])
+        notice.configure(text="Ideal shapes, not grid cells; overlapping materials are not resolved. "
+                         "Orange = source, green = detector, purple = source & detector."
+                         + (" PCB bitmap geometry is not shown." if self.mode.get() == "PCB" else ""))
+        self.viewer_3d_state = state
+        canvas.draw_idle()
+
     def draw(self) -> None:
+        self.update_3d_view()
         self.canvas.delete("all")
         left, top, width, height = self.bounds()
         size, shape, spacing = self.grid.size, self.grid.shape, self.grid.spacing
@@ -870,10 +1055,11 @@ class Editor:
             else:
                 x = left + obj.position[0] / size[0] * width
                 y = top + (1 - obj.position[1] / size[1]) * height
-                color = "#df6f00" if kind == "Source" else "#008455"
+                color = {"Source": "#df6f00", "Detector": "#008455", "Source & Detector": "#7537a5"}[kind]
                 self.canvas.create_oval(x-6, y-6, x+6, y+6, fill=color,
                                         outline="black", width=3 if selected else 1)
-                self.canvas.create_text(x + 9, y - 10, text=f"{kind[0]}{i+1} z={obj.position[2]:.3g}",
+                label = "SD" if kind == "Source & Detector" else kind[0]
+                self.canvas.create_text(x + 9, y - 10, text=f"{label}{i+1} z={obj.position[2]:.3g}",
                                         anchor="w", fill=color)
         self.canvas.create_text(left + width/2, top + height + 25, text=f"x (m): 0 to {size[0]:g}")
         self.canvas.create_text(15, top + height/2, text=f"y\n(m)\n0 to\n{size[1]:g}")
@@ -888,15 +1074,24 @@ class Editor:
                 raise ValueError("Time samples must be at least 3.")
             blocks = tuple(obj for kind, obj in self.objects if kind in ("Block", "Circle")
                            and isinstance(obj, (MaterialBlock, MaterialCircle)))
-            sources = tuple(obj for kind, obj in self.objects if kind == "Source" and isinstance(obj, Point))
-            detectors = tuple(obj for kind, obj in self.objects if kind == "Detector" and isinstance(obj, Point))
+            sources = tuple(obj for kind, obj in self.objects if kind in ("Source", "Source & Detector")
+                            and isinstance(obj, Point))
+            detectors = tuple(obj for kind, obj in self.objects if kind in ("Detector", "Source & Detector")
+                              and isinstance(obj, Point))
             if not sources or not detectors:
                 raise ValueError("Place at least one source and one detector.")
             mode = self.mode.get()
             validate_mode_grid(mode, self.grid)
             slices = self.settings()
             grid = self.grid
-        except ValueError as exc:
+            metadata = reference_metadata(mode, grid, sources, detectors, nt)
+            reference = self.reference_data if self.use_reference.get() else None
+            if self.use_reference.get() and reference is None:
+                raise ValueError("Select a reference or uncheck reference subtraction.")
+            if reference is not None and reference[0] != metadata:
+                raise ValueError("Reference does not match the grid, sources, detectors, time samples, "
+                                 "base geometry or solver settings. Select a compatible reference.")
+        except (ValueError, OSError) as exc:
             messagebox.showerror("Cannot run", str(exc), parent=self.root)
             return
         pml = min(grid.shape) // 4
@@ -921,7 +1116,16 @@ class Editor:
                 times, signals, recording = simulate(mode, blocks, sources, detectors, nt, self.cancel,
                                                       lambda done, total: self.messages.put(("progress", done, total)),
                                                       slices, grid)
-                self.messages.put(("done", times, signals, detectors, recording))
+                if reference is not None:
+                    ref_times, ref_signals = reference[1], reference[2]
+                    if not np.allclose(times, ref_times, rtol=1e-12, atol=0):
+                        raise ValueError("Reference sample times do not match this simulation.")
+                    with np.errstate(over="raise", invalid="raise"):
+                        plotted = signals.astype(np.float64) - ref_signals
+                else:
+                    plotted = signals
+                self.messages.put(("done", times, signals, detectors, recording, metadata, plotted,
+                                   reference is not None))
             except (ValueError, OSError, MemoryError, FloatingPointError, InterruptedError) as exc:
                 self.messages.put(("error", str(exc)))
             except Exception:
@@ -945,7 +1149,11 @@ class Editor:
                     self.run_button.config(state="normal")
                     self.cancel_button.config(state="disabled")
                     self.status.set("Simulation complete.")
-                    self.show_results(message[1], message[2], message[3])
+                    self.last_reference_data = (message[5], message[1], message[2])
+                    self.save_reference_button.config(state="normal")
+                    self.last_detector_plot = (message[1], message[6], message[3], message[7])
+                    self.plot_detector_button.config(state="normal")
+                    self.plot_detector()
                     self.slice_data = message[4]
                     if self.slice_data is not None:
                         self.play_button.config(state="normal")
@@ -955,12 +1163,13 @@ class Editor:
             pass
         self.root.after(100, self.poll)
 
-    def show_results(self, times: np.ndarray, signals: np.ndarray, detectors: tuple[Point, ...]) -> None:
+    def show_results(self, times: np.ndarray, signals: np.ndarray, detectors: tuple[Point, ...],
+                     *, difference: bool = False) -> None:
         from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
         from matplotlib.figure import Figure
 
         window = tk.Toplevel(self.root)
-        window.title("Detector signals")
+        window.title("Scattered-field estimate (signal - reference)" if difference else "Detector signals")
         controls = ttk.Frame(window)
         controls.pack(fill="x", padx=5, pady=5)
         ttk.Label(controls, text="Gain start (ns)").pack(side="left")

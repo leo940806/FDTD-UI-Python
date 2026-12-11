@@ -13,6 +13,9 @@ fifth time sample is saved. The full 3D field history is not retained.
 During playback, edit each slice's vmin and vmax and press Enter or Apply.
 Drag the time slider to inspect a recorded frame; this pauses playback.
 Use Play/Pause to resume or stop the animation.
+Runs use up to three CPU threads for independent field components on larger grids.
+Sources add successive changes of a Gaussian to the split fields on every time
+step; this differs from the original MATLAB hard source and is not a calibrated current.
 New slice recordings include a red permittivity / blue conductivity overlay.
 The wave is shown in grayscale to distinguish it from the material colors.
 Use the Material opacity slider during playback to adjust its transparency.
@@ -26,8 +29,11 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +46,8 @@ MU0 = 1.25663706e-6
 C = 1.0 / math.sqrt(MU0 * EPSILON0)
 COURANT = 0.8
 BITMAP_DIR = Path(__file__).resolve().parent / "waveguide_PCB"
+PARALLEL_MIN_CELLS = 300_000
+SOURCE_MODEL = "soft-gaussian-difference-v2"
 
 
 @dataclass(frozen=True)
@@ -212,6 +220,7 @@ class FDTD:
             self.source_x = np.array([], dtype=int)
             self.source_y = np.array([], dtype=int)
         self.point_sources = None if sources is None else []
+        self._executor: ThreadPoolExecutor | None = None
         if self.point_sources is not None:
             for source in sources:
                 component, index = self.point_index(source)
@@ -307,66 +316,138 @@ class FDTD:
             indices.append(self.pml + cell_index(value, n, spacing))
         return component, (indices[0], indices[1], indices[2])
 
-    def step(self, t: int) -> None:
-        """Advance one step; t is the original MATLAB one-based time index."""
-        if t != self.time_index + 1:
-            raise ValueError(f"Expected time index {self.time_index + 1}, got {t}.")
-        nx, ny, nz = self.nx, self.ny, self.nz
-        dx, dy, dz = self.dx, self.dy, self.dz
-        (axe, bxe), (aye, bye), (aze, bze) = self.e_coeff
-        (axh, bxh), (ayh, byh), (azh, bzh) = self.h_coeff
-        ex, exy, exz = self.ex, self.exy, self.exz
-        ey, eyx, eyz = self.ey, self.eyx, self.eyz
-        ez, ezx, ezy = self.ez, self.ezx, self.ezy
-        hx, hxy, hxz = self.hx, self.hxy, self.hxz
-        hy, hyx, hyz = self.hy, self.hyx, self.hyz
-        hz, hzx, hzy = self.hz, self.hzx, self.hzy
+    @contextmanager
+    def parallel_updates(self):
+        """Parallelize independent components during a run on sufficiently large grids."""
+        if self._executor is not None:
+            raise RuntimeError("Parallel updates are already active for this simulation.")
+        if self.nx * self.ny * self.nz < PARALLEL_MIN_CELLS or (os.cpu_count() or 1) < 2:
+            yield
+            return
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="fdtd") as executor:
+            self._executor = executor
+            try:
+                yield
+            finally:
+                self._executor = None
 
-        # Electric field update.
+    @staticmethod
+    def _thread_update(update, error_settings) -> None:
+        with np.errstate(**error_settings):
+            update()
+
+    def _update_phase(self, updates) -> None:
+        if self._executor is None:
+            for update in updates:
+                update()
+        else:
+            settings = np.geterr()
+            futures = [self._executor.submit(self._thread_update, update, settings) for update in updates]
+            wait(futures)
+            for future in futures:
+                future.result()
+
+    def _update_ex(self) -> None:
+        nx, ny, nz = self.nx, self.ny, self.nz
+        dy, dz = self.dy, self.dz
+        (_, _), (aye, bye), (aze, bze) = self.e_coeff
+        ex, exy, exz = self.ex, self.exy, self.exz
+        hy, hz = self.hy, self.hz
         s = np.s_[:nx, 1:ny, 1:nz]
         exy[s] = aye[s] * exy[s] + bye[s] * (hz[s] - hz[:nx, :ny-1, 1:nz]) / dy
         exz[s] = aze[s] * exz[s] - bze[s] * (hy[s] - hy[:nx, 1:ny, :nz-1]) / dz
         ex[s] = exy[s] + exz[s]
 
+    def _update_ey(self) -> None:
+        nx, ny, nz = self.nx, self.ny, self.nz
+        dx, dz = self.dx, self.dz
+        (axe, bxe), (_, _), (aze, bze) = self.e_coeff
+        ey, eyx, eyz = self.ey, self.eyx, self.eyz
+        hx, hz = self.hx, self.hz
         s = np.s_[1:nx, :ny, 1:nz]
         eyx[s] = axe[s] * eyx[s] - bxe[s] * (hz[s] - hz[:nx-1, :ny, 1:nz]) / dx
         eyz[s] = aze[s] * eyz[s] + bze[s] * (hx[s] - hx[1:nx, :ny, :nz-1]) / dz
         ey[s] = eyx[s] + eyz[s]
 
+    def _update_ez(self) -> None:
+        nx, ny, nz = self.nx, self.ny, self.nz
+        dx, dy = self.dx, self.dy
+        (axe, bxe), (aye, bye), (_, _) = self.e_coeff
+        ez, ezx, ezy = self.ez, self.ezx, self.ezy
+        hx, hy = self.hx, self.hy
         s = np.s_[1:nx, 1:ny, :nz]
         ezx[s] = axe[s] * ezx[s] + bxe[s] * (hy[s] - hy[:nx-1, 1:ny, :nz]) / dx
         ezy[s] = aye[s] * ezy[s] - bye[s] * (hx[s] - hx[1:nx, :ny-1, :nz]) / dy
         ez[s] = ezx[s] + ezy[s]
 
-        # MATLAB indexes red x and y lists independently (Cartesian product).
-        amplitude = 10 * math.exp(-0.5 * ((t - 50) / (50 / 2.35482)) ** 2)
-        if self.point_sources is None:
-            ex[:, :, self.source_z][np.ix_(self.source_x, self.source_y)] = amplitude
-        else:
-            for component, index in self.point_sources:
-                if component.startswith("e"):
-                    getattr(self, component)[index] = amplitude
-
-        # Magnetic field update.
+    def _update_hx(self) -> None:
+        nx, ny, nz = self.nx, self.ny, self.nz
+        dy, dz = self.dy, self.dz
+        (_, _), (ayh, byh), (azh, bzh) = self.h_coeff
+        hx, hxy, hxz = self.hx, self.hxy, self.hxz
+        ey, ez = self.ey, self.ez
         s = np.s_[1:nx, :ny, :nz]
         hxy[s] = ayh[s] * hxy[s] - byh[s] * (ez[1:nx, 1:ny+1, :nz] - ez[s]) / dy
         hxz[s] = azh[s] * hxz[s] + bzh[s] * (ey[1:nx, :ny, 1:nz+1] - ey[s]) / dz
         hx[s] = hxy[s] + hxz[s]
 
+    def _update_hy(self) -> None:
+        nx, ny, nz = self.nx, self.ny, self.nz
+        dx, dz = self.dx, self.dz
+        (axh, bxh), (_, _), (azh, bzh) = self.h_coeff
+        hy, hyx, hyz = self.hy, self.hyx, self.hyz
+        ex, ez = self.ex, self.ez
         s = np.s_[:nx, 1:ny, :nz]
         hyx[s] = axh[s] * hyx[s] + bxh[s] * (ez[1:nx+1, 1:ny, :nz] - ez[s]) / dx
         hyz[s] = azh[s] * hyz[s] - bzh[s] * (ex[:nx, 1:ny, 1:nz+1] - ex[s]) / dz
         hy[s] = hyx[s] + hyz[s]
 
+    def _update_hz(self) -> None:
+        nx, ny, nz = self.nx, self.ny, self.nz
+        dx, dy = self.dx, self.dy
+        (axh, bxh), (ayh, byh), (_, _) = self.h_coeff
+        hz, hzx, hzy = self.hz, self.hzx, self.hzy
+        ex, ey = self.ex, self.ey
         s = np.s_[:nx, :ny, 1:nz]
         hzx[s] = axh[s] * hzx[s] - bxh[s] * (ey[1:nx+1, :ny, 1:nz] - ey[s]) / dx
         hzy[s] = ayh[s] * hzy[s] + byh[s] * (ex[:nx, 1:ny+1, 1:nz] - ex[s]) / dy
         hz[s] = hzx[s] + hzy[s]
+
+    def step(self, t: int) -> None:
+        """Advance one step; t is the original MATLAB one-based time index."""
+        if t != self.time_index + 1:
+            raise ValueError(f"Expected time index {self.time_index + 1}, got {t}.")
+        self._update_phase((self._update_ex, self._update_ey, self._update_ez))
+
+        amplitude = 10 * math.exp(-0.5 * ((t - 50) / (50 / 2.35482)) ** 2)
+        if t > 2:
+            amplitude -= 10 * math.exp(-0.5 * ((t - 1 - 50) / (50 / 2.35482)) ** 2)
+        if self.point_sources is None:
+            index = np.ix_(np.unique(self.source_x), np.unique(self.source_y), [self.source_z])
+            self.exy[index] += amplitude / 2
+            self.exz[index] += amplitude / 2
+            self.ex[index] = self.exy[index] + self.exz[index]
+        else:
+            for component, index in self.point_sources:
+                if component.startswith("e"):
+                    self._inject_soft_source(component, index, amplitude)
+
+        self._update_phase((self._update_hx, self._update_hy, self._update_hz))
         if self.point_sources is not None:
             for component, index in self.point_sources:
                 if component.startswith("h"):
-                    getattr(self, component)[index] = amplitude
+                    self._inject_soft_source(component, index, amplitude)
         self.time_index = t
+
+    def _inject_soft_source(self, component: str, index: tuple[int, int, int], amplitude: float) -> None:
+        split_names = {
+            "ex": ("exy", "exz"), "ey": ("eyx", "eyz"), "ez": ("ezx", "ezy"),
+            "hx": ("hxy", "hxz"), "hy": ("hyx", "hyz"), "hz": ("hzx", "hzy"),
+        }
+        first, second = (getattr(self, name) for name in split_names[component])
+        first[index] += amplitude / 2
+        second[index] += amplitude / 2
+        getattr(self, component)[index] = first[index] + second[index]
 
     def run(self, nt: int, progress: bool = True, recorder: SliceRecorder | None = None) -> np.ndarray:
         """Run from the initial state, returning the MATLAB-style Ez probe history."""
@@ -379,7 +460,7 @@ class FDTD:
         history = np.zeros(nt, dtype=np.float32)
         if recorder is not None:
             recorder.capture(1)
-        with np.errstate(over="raise", invalid="raise", divide="raise"):
+        with self.parallel_updates(), np.errstate(over="raise", invalid="raise", divide="raise"):
             for t in range(2, nt):
                 self.step(t)
                 history[t - 1] = self.ez[self.probe]

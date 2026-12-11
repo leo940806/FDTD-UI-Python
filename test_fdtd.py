@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from fdtd import EPSILON0, FDTD, SliceRecorder, material_overlay, play_slices, show_slice_data
+from fdtd import EPSILON0, FDTD, Point, SliceRecorder, material_overlay, play_slices, show_slice_data
 
 
 FIELD_NAMES = (
@@ -64,9 +64,13 @@ def scalar_step(sim, fields, t):
                 ezy[q] = aye[q]*ezy[q] - bye[q]*(hx[q]-hx[i, j-1, k])/dy
                 ez[q] = ezx[q] + ezy[q]
     amplitude = 10*math.exp(-0.5*((t-50)/(50/2.35482))**2)
+    if t > 2:
+        amplitude -= 10*math.exp(-0.5*((t-1-50)/(50/2.35482))**2)
     for i in sim.source_x:
         for j in sim.source_y:
-            ex[i, j, sim.source_z] = amplitude
+            exy[i, j, sim.source_z] += amplitude / 2
+            exz[i, j, sim.source_z] += amplitude / 2
+            ex[i, j, sim.source_z] = exy[i, j, sim.source_z] + exz[i, j, sim.source_z]
     for i in range(1, nx):
         for j in range(ny):
             for k in range(nz):
@@ -91,6 +95,62 @@ def scalar_step(sim, fields, t):
 
 
 class FDTDTests(unittest.TestCase):
+    def test_soft_source_adds_to_both_split_fields_and_preserves_returning_field(self):
+        for component, splits in (("Ex", ("exy", "exz")), ("Ey", ("eyx", "eyz")),
+                                  ("Ez", ("ezx", "ezy")), ("Hx", ("hxy", "hxz")),
+                                  ("Hy", ("hyx", "hyz")), ("Hz", ("hzx", "hzy"))):
+            point = Point((0.025, 0.025, 0.025), component)
+            source = FDTD(None, None, (10, 10, 10), sources=(point,))
+            control = FDTD(None, None, (10, 10, 10), sources=())
+            _, index = source.point_index(point)
+            for sim in (source, control):
+                getattr(sim, splits[0])[index] = 2
+                getattr(sim, splits[1])[index] = 3
+                getattr(sim, component.lower())[index] = 5
+            source.step(2)
+            control.step(2)
+            amplitude = 10 * math.exp(-0.5 * ((2 - 50) / (50 / 2.35482)) ** 2)
+            for split in splits:
+                self.assertAlmostEqual(float(getattr(source, split)[index] - getattr(control, split)[index]),
+                                       amplitude / 2, places=5)
+            self.assertAlmostEqual(float(getattr(source, component.lower())[index]
+                                         - getattr(control, component.lower())[index]), amplitude, places=5)
+            self.assertAlmostEqual(float(getattr(source, component.lower())[index]),
+                                   float(getattr(source, splits[0])[index] + getattr(source, splits[1])[index]),
+                                   places=6)
+
+    def test_parallel_updates_match_sequential_fields_and_sources(self):
+        sources = tuple(Point((0.025 + i * 0.01, 0.025, 0.025), component)
+                        for i, component in enumerate(("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")))
+        for factory in (small_simulation,
+                        lambda: FDTD(None, None, (10, 9, 10), (0.01, 0.02, 0.03), sources=sources)):
+            sequential, parallel = factory(), factory()
+            rng = np.random.default_rng(42)
+            for name in FIELD_NAMES:
+                field = getattr(sequential, name)
+                field[:] = rng.normal(scale=0.01, size=field.shape).astype(np.float32)
+                getattr(parallel, name)[:] = field
+            with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=4):
+                with parallel.parallel_updates():
+                    self.assertIsNotNone(parallel._executor)
+                    for t in range(2, 8):
+                        sequential.step(t)
+                        parallel.step(t)
+                        for name in FIELD_NAMES:
+                            np.testing.assert_array_equal(getattr(parallel, name), getattr(sequential, name),
+                                                          err_msg=f"{name}, step {t}")
+            self.assertIsNone(parallel._executor)
+
+    def test_parallel_worker_errors_propagate_and_shutdown(self):
+        sim = small_simulation()
+        sim.exy.fill(np.finfo(np.float32).max)
+        sim.e_coeff[1][0].fill(2)
+        with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=4):
+            with self.assertRaises(FloatingPointError):
+                sim.run(3, progress=False)
+        self.assertIsNone(sim._executor)
+        self.assertEqual(sim.time_index, 1)
+
     def test_blue_via_matches_reflected_bitmap_and_saved_overlay(self):
         sim = small_simulation()
         p = sim.pml

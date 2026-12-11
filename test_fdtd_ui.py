@@ -15,6 +15,71 @@ from fdtd import C, COURANT, EPSILON0, MU0, FDTD, MaterialBlock, MaterialCircle,
 
 
 class SceneTests(unittest.TestCase):
+    def test_colocated_soft_source_pulse_returns_to_baseline(self):
+        grid = fdtd_ui.Grid((16, 16, 16))
+        for component in ("Ex", "Hx"):
+            point = Point((0.075, 0.075, 0.075), component)
+            _, signals, _ = fdtd_ui.simulate("Empty", (), (point,), (point,), 251,
+                                              threading.Event(), lambda *_: None, grid=grid)
+            trace = signals[0]
+            peak = np.max(np.abs(trace))
+            self.assertGreater(float(peak), 1.0)
+            self.assertLess(float(np.max(np.abs(trace[149:]))), float(peak) * 0.01,
+                            msg=f"{component} soft source left a persistent offset")
+
+    def test_reference_subtraction_same_scene_and_scatterer(self):
+        grid = fdtd_ui.Grid((12, 12, 12))
+        point = Point((0.045, 0.045, 0.045), "Ex")
+        block = MaterialBlock((0.07, 0.03, 0.03), (0.09, 0.06, 0.06), 6, 1, 0)
+        settings = fdtd_ui.SliceSettings("Ex", ("xy",), (0.045,), 5)
+        document = fdtd_ui.scene_data("Empty", [("Source & Detector", point)], 75, 0.045, settings, grid)
+        self.assertEqual(fdtd_ui.parse_scene(json.loads(json.dumps(document)))[1],
+                         [("Source & Detector", point)])
+
+        def run(blocks):
+            return fdtd_ui.simulate("Empty", blocks, (point,), (point,), 75, threading.Event(),
+                                    lambda *_: None, settings, grid)
+
+        times, baseline, _ = run(())
+        _, repeat, _ = run(())
+        _, target, _ = run((block,))
+        np.testing.assert_array_equal(repeat - baseline, np.zeros_like(baseline))
+        self.assertGreater(float(np.max(np.abs(target - baseline))), 1e-5)
+        self.assertEqual(times.shape, (74,))
+
+    def test_parallel_simulation_matches_detector_and_slice_outputs(self):
+        grid = fdtd_ui.Grid((10, 10, 10))
+        sources = (Point((0.025, 0.025, 0.025), "Ex"),
+                   Point((0.045, 0.025, 0.025), "Hz"))
+        detectors = (sources[0], sources[1], Point((0.035, 0.025, 0.025), "Ey"))
+        block = MaterialBlock((0.02, 0.02, 0.02), (0.06, 0.06, 0.06), 4, 1, 0.1)
+        settings = fdtd_ui.SliceSettings("Ex", ("xy", "xz", "yz"), (0.025, 0.025, 0.025), 2)
+
+        def run():
+            return fdtd_ui.simulate("Empty", (block,), sources, detectors, 10, threading.Event(),
+                                    lambda *_: None, settings, grid)
+
+        sequential = run()
+        with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=4):
+            parallel = run()
+        np.testing.assert_array_equal(parallel[0], sequential[0])
+        np.testing.assert_array_equal(parallel[1], sequential[1])
+        self.assertEqual(parallel[2].keys(), sequential[2].keys())
+        for key in parallel[2]:
+            np.testing.assert_array_equal(parallel[2][key], sequential[2][key], err_msg=key)
+
+    def test_parallel_cancellation_releases_workers(self):
+        source = Point((0.025, 0.025, 0.025), "Ex")
+        grid = fdtd_ui.Grid((10, 10, 10))
+        simulation = FDTD(None, None, grid.shape, grid.spacing, sources=(source,))
+        cancel = threading.Event()
+        cancel.set()
+        with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=4), \
+             patch("fdtd_ui.build_simulation", return_value=simulation):
+            with self.assertRaises(InterruptedError):
+                fdtd_ui.simulate("Empty", (), (source,), (source,), 5, cancel, lambda *_: None, grid=grid)
+        self.assertIsNone(simulation._executor)
+
     def test_circle_scene_solver_and_overlap(self):
         grid = fdtd_ui.Grid((10, 10, 10), (0.01, 0.02, 0.01))
         circle = MaterialCircle((0.045, 0.09), 0.03, 0.02, 0.05, 4, 2, 0.1)
@@ -201,6 +266,213 @@ class SceneTests(unittest.TestCase):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_save_select_reference_and_plot_difference(self):
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            root.update()
+            self.assertEqual(str(editor.plot_detector_button.cget("state")), "disabled")
+            with patch("fdtd_ui.messagebox.showerror") as error:
+                editor.plot_detector()
+                error.assert_called_once()
+            for variable in editor.grid_extents:
+                variable.set("0.1")
+            for variable in editor.grid_spacing:
+                variable.set("0.01")
+            editor.apply_grid()
+            editor.view_z.set("0.025")
+            for variable in editor.slice_positions.values():
+                variable.set("0.025")
+            editor.values["x0"].set("0.025")
+            editor.values["y0"].set("0.025")
+            editor.values["z0"].set("0.025")
+            editor.tool.set("Source & Detector")
+            editor.add_using_form()
+            editor.steps.set("8")
+
+            def finish():
+                editor.worker.join(timeout=20)
+                self.assertFalse(editor.worker.is_alive())
+                editor.poll()
+                root.update()
+
+            with tempfile.TemporaryDirectory() as directory, \
+                 patch.object(editor, "show_results") as results, \
+                 patch.object(editor, "play_last"):
+                editor.start()
+                finish()
+                self.assertEqual(results.call_args.kwargs["difference"], False)
+                original = results.call_args.args[1].copy()
+                self.assertEqual(str(editor.plot_detector_button.cget("state")), "normal")
+                editor.objects.clear()
+                editor.plot_detector_button.invoke()
+                np.testing.assert_array_equal(results.call_args.args[1], original)
+                self.assertEqual(results.call_args.args[2], (Point((0.025, 0.025, 0.025), "Ex"),))
+                self.assertFalse(results.call_args.kwargs["difference"])
+                editor.objects.append(("Source & Detector", Point((0.025, 0.025, 0.025), "Ex")))
+                path = Path(directory) / "reference.json"
+                with patch("fdtd_ui.filedialog.asksaveasfilename", return_value=str(path)):
+                    editor.save_reference()
+                with patch("fdtd_ui.filedialog.askopenfilename", return_value=str(path)):
+                    editor.open_reference()
+                self.assertTrue(editor.use_reference.get())
+                editor.start()
+                finish()
+                self.assertTrue(results.call_args.kwargs["difference"])
+                np.testing.assert_array_equal(results.call_args.args[1], np.zeros_like(original))
+                with patch("fdtd_ui.filedialog.asksaveasfilename", return_value=str(path)):
+                    editor.save_reference()
+                _, _, saved = fdtd_ui.load_reference(str(path))
+                np.testing.assert_array_equal(saved, original)
+                editor.tool.set("Block")
+                for name, value in (("x0", "0.02"), ("y0", "0.02"), ("z0", "0.02"),
+                                    ("x1", "0.04"), ("y1", "0.04"), ("z1", "0.04")):
+                    editor.values[name].set(value)
+                editor.add_using_form()
+                editor.start()
+                finish()
+                self.assertGreater(float(np.max(np.abs(results.call_args.args[1]))), 1e-6)
+                np.testing.assert_allclose(results.call_args.args[1],
+                                           editor.last_reference_data[2].astype(float) - original)
+                difference = results.call_args.args[1].copy()
+                editor.use_reference.set(False)
+                editor.plot_detector_button.invoke()
+                np.testing.assert_array_equal(results.call_args.args[1], difference)
+                self.assertTrue(results.call_args.kwargs["difference"])
+                editor.use_reference.set(True)
+                editor.steps.set("9")
+                with patch("fdtd_ui.messagebox.showerror") as error:
+                    old_worker = editor.worker
+                    editor.start()
+                    error.assert_called_once()
+                    self.assertIs(editor.worker, old_worker)
+                editor.plot_detector_button.invoke()
+                np.testing.assert_array_equal(results.call_args.args[1], difference)
+                editor.steps.set("8")
+                previous = dict(editor.reference_data[0], source_model="soft-field-increment-v1")
+                editor.reference_data = (previous, editor.reference_data[1], editor.reference_data[2])
+                with patch("fdtd_ui.messagebox.showerror") as error:
+                    old_worker = editor.worker
+                    editor.start()
+                    error.assert_called_once()
+                    self.assertIs(editor.worker, old_worker)
+                editor.use_reference.set(False)
+                editor.start()
+                finish()
+                self.assertFalse(results.call_args.kwargs["difference"])
+                document = json.loads(path.read_text(encoding="utf-8"))
+                document["signals"] = [[float("nan")]]
+                path.write_text(json.dumps(document), encoding="utf-8")
+                with patch("fdtd_ui.filedialog.askopenfilename", return_value=str(path)), \
+                     patch("fdtd_ui.messagebox.showerror") as error:
+                    editor.open_reference()
+                    error.assert_called_once()
+        finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
+            root.destroy()
+
+    def test_3d_view_tracks_scene_and_preserves_xy_editing(self):
+        from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+        class RecordingPoly(Poly3DCollection):
+            def __init__(self, faces, **kwargs):
+                self.faces = faces
+                super().__init__(faces, **kwargs)
+
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            root.update()
+            editor.open_3d_view()
+            root.update()
+            window, axes, canvas, notice = editor.viewer_3d
+            editor.open_3d_view()
+            self.assertIs(editor.viewer_3d[0], window)
+            self.assertEqual(len(axes.collections), 0)
+            self.assertEqual(axes.get_zlim3d(), (0, 0.5))
+
+            editor.tool.set("Block")
+            left, top, width, height = editor.bounds()
+            editor.canvas.event_generate("<ButtonPress-1>", x=int(left + 0.2 * width),
+                                         y=int(top + 0.8 * height))
+            with patch("mpl_toolkits.mplot3d.art3d.Poly3DCollection", RecordingPoly):
+                editor.canvas.event_generate("<ButtonRelease-1>", x=int(left + 0.4 * width),
+                                             y=int(top + 0.6 * height))
+            block = editor.objects[0][1]
+            vertices = np.asarray(axes.collections[0].faces).reshape(-1, 3)
+            np.testing.assert_allclose(vertices.min(axis=0), block.lower)
+            np.testing.assert_allclose(vertices.max(axis=0), block.upper)
+            root.update()
+            self.assertEqual(editor.objects[0][0], "Block")
+            self.assertEqual(len(axes.collections), 1)
+
+            axes.view_init(elev=15, azim=35)
+            axes.set_xlim3d(0.1, 0.7)
+            editor.tool.set("Circle")
+            editor.values["x0"].set("0.5")
+            editor.values["y0"].set("0.5")
+            editor.values["radius"].set("0.1")
+            with patch("mpl_toolkits.mplot3d.art3d.Poly3DCollection", RecordingPoly):
+                editor.add_using_form()
+            circle = editor.objects[1][1]
+            faces = axes.collections[1].faces
+            vertices = np.concatenate([np.asarray(face) for face in faces])
+            np.testing.assert_allclose(vertices.min(axis=0), circle.lower, atol=1e-12)
+            np.testing.assert_allclose(vertices.max(axis=0), circle.upper, atol=1e-12)
+            np.testing.assert_allclose(np.hypot(vertices[:, 0] - circle.center[0],
+                                               vertices[:, 1] - circle.center[1]), circle.radius)
+            root.update()
+            self.assertEqual(len(axes.collections), 2)
+            self.assertAlmostEqual(axes.elev, 15)
+            self.assertAlmostEqual(axes.azim, 35)
+            np.testing.assert_allclose(axes.get_xlim3d(), (0.1, 0.7))
+            editor.tool.set("Source")
+            editor.add_using_form()
+            editor.tool.set("Detector")
+            editor.add_using_form()
+            root.update()
+            self.assertEqual([text.get_text() for text in axes.texts], [" S3 Ex", " D4 Ex"])
+            np.testing.assert_allclose(axes.lines[0].get_data_3d(), [[0.5], [0.5], [0.2]])
+
+            editor.delete_selected()
+            root.update()
+            self.assertEqual([text.get_text() for text in axes.texts], [" S3 Ex"])
+            editor.selected = 1
+            editor.set_form(editor.objects[1][1])
+            editor.values["radius"].set("0.15")
+            editor.apply_selected()
+            root.update()
+            self.assertEqual(editor.viewer_3d_state[2][1][1].radius, 0.15)
+            editor.mode.set("PCB")
+            editor.draw()
+            self.assertIn("PCB bitmap geometry is not shown", notice.cget("text"))
+            editor.mode.set("Empty")
+            editor.grid_extents[0].set("1.2")
+            editor.apply_grid()
+            root.update()
+            np.testing.assert_allclose(axes.get_xlim3d(), (0, 1.2))
+            scene = fdtd_ui.scene_data("Empty", [("Detector", Point((0.3, 0.4, 0.1), "Hz"))],
+                                       10, 0.25, editor.settings(), editor.grid)
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "scene.json"
+                path.write_text(json.dumps(scene), encoding="utf-8")
+                with patch("fdtd_ui.filedialog.askopenfilename", return_value=str(path)):
+                    editor.open_scene()
+                root.update()
+                self.assertEqual(len(axes.collections), 0)
+                self.assertEqual([text.get_text() for text in axes.texts], [" D1 Hz"])
+                np.testing.assert_allclose(axes.lines[0].get_data_3d(), [[0.3], [0.4], [0.1]])
+            root.tk.call(window.protocol("WM_DELETE_WINDOW"))
+            self.assertIsNone(editor.viewer_3d)
+            editor.open_3d_view()
+            root.update()
+            self.assertEqual([text.get_text() for text in editor.viewer_3d[1].texts], [" D1 Hz"])
+        finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
+            root.destroy()
+
     def test_circle_two_click_preview_edit_and_cancel(self):
         root = tk.Tk()
         try:
@@ -502,7 +774,13 @@ class DesktopTests(unittest.TestCase):
                 editor.poll()
                 play.assert_called_once_with(editor.slice_data, block=False, autoplay=False)
             self.assertEqual(editor.status.get(), "Simulation complete.")
-            self.assertTrue(any(isinstance(child, tk.Toplevel) for child in root.winfo_children()))
+            plot = next(child for child in root.winfo_children()
+                        if isinstance(child, tk.Toplevel) and child.title() == "Detector signals")
+            plot.destroy()
+            editor.plot_detector_button.invoke()
+            root.update()
+            self.assertTrue(any(isinstance(child, tk.Toplevel) and child.title() == "Detector signals"
+                                for child in root.winfo_children()))
             self.assertIsNotNone(editor.slice_data)
             with tempfile.TemporaryDirectory() as directory:
                 scene = Path(directory) / "scene.json"
@@ -531,6 +809,8 @@ class DesktopTests(unittest.TestCase):
                     editor.save_slices()
                     error.assert_called_once()
         finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
             root.destroy()
 
 

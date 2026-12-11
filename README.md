@@ -48,16 +48,39 @@ Tcl/Tk component of your Python installation.
    coordinates use x0 and y0; its radius can also be edited in the panel. Select a material
    preset and **Assign Material**, or enter custom values. Use **Apply to
    selected object** to apply property edits.
+   Select **3D View** to open a rotatable, zoomable view of the domain, blocks,
+   cylinders, sources and detectors. It updates as you edit; creation and editing
+   remain in the XY view. Orange markers indicate sources and green markers
+   indicate detectors.
 4. Select **Source** and click in the XY view; set its z position and field
    component. Repeat with **Detector**. Place at least one of each and use
-   **Apply to selected object** after editing its properties.
+   **Apply to selected object** after editing its properties. Alternatively,
+   select **Source & Detector** to excite and record the same component at
+   the same location.
 5. Set **Time samples** and select **Run**. Detector signals open in a plot.
    The gain controls change the display only; use a gain rate of zero to see
-   the original signal.
+   the original signal. **Plot Detector** reopens the last completed run's
+   plot, even after scene edits. Reopened plots start with zero gain; the
+   data stays in memory until the application closes or another run completes.
 6. To animate fields, choose a field component, select one or more XY/XZ/YZ
    planes and their physical coordinates, and run the simulation. The animation
    opens paused. Use **Play Last** to replay it or **Save Slices** to save an
    NPZ archive.
+
+To estimate scattering, first run a scene containing the intended background,
+without the object of interest. Select **Save as Reference** to save the last
+run's raw detector traces. Then add or change the object, select **Open
+Reference**, and run with **Subtract selected reference** checked. The detector
+plot shows the new trace minus the reference; the animation still shows the
+new run's total field. Uncheck subtraction to plot the total detector signal.
+Saving a reference always saves the last run's raw signal, even if its plot
+showed a difference.
+
+The grid, base mode, PCB bitmaps, sources, detectors, time samples and solver
+source model must match the reference. Material objects can differ deliberately;
+make sure unchanged objects and the rest of the background are appropriate.
+The reference is the scene you ran, not an automatically generated air scene.
+The difference is a scattered-field estimate, not calibrated S11.
 
 Use **Save Scene** and **Open Scene** to save and restore geometry and run
 settings as JSON. PCB scenes reference the bitmap files rather than embedding
@@ -71,15 +94,26 @@ Coordinates refer to the unpadded physical domain; PML absorbing layers are
 added outside it. Points map to the containing grid cell. Circles include XY
 cell centres on or inside their radius and z cell centres in their half-open
 z bounds; the entire circle must fit within the XY domain. Later material blocks
-override earlier blocks, including circles. Sources impose a hard Gaussian pulse on the chosen
-field component, so a detector at the same cell and component records the
-imposed source rather than an independent reflected field.
+override earlier blocks, including circles. Sources add the step-to-step change
+of a Gaussian (amplitude 10, centre 50 and FWHM 50 time steps) to the chosen
+field component and its split fields. This is an uncalibrated soft source,
+not a prescribed field waveform or calibrated current; the measured waveform
+depends on the scene. A colocated detector records the total field, including
+excitation and returning waves. References saved with the previous source model
+cannot be reused; run and save the reference again.
+
+Simulation runs automatically update independent field components on up to
+three CPU threads for larger grids. Small grids use sequential updates to avoid
+thread overhead. Speedup depends on the computer and grid; parallel updates may
+use additional temporary memory. No extra packages or CUDA are required.
 
 ## Limitations
 
 - Detector plots are field traces, not calibrated S11 or S21 measurements.
 - Material presets are illustrative and nondispersive; resolve the geometry
   and relevant wavelengths with a sufficiently fine grid.
+- The 3D view shows ideal object shapes, not grid cells or the final material
+  after overlaps. PCB bitmap geometry is not shown in the 3D view.
 - Simulations and animations can require substantial memory, especially on
   fine 3D grids.
 - The standalone `fdtd.py` simulation command currently fails because its
