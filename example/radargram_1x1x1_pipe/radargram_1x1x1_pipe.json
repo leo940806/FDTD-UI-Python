@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "mode": "Empty",
+  "grid_shape": [
+    100,
+    100,
+    100
+  ],
+  "spacing_m": [
+    0.01,
+    0.01,
+    0.01
+  ],
+  "time_samples": 500,
+  "view_z_m": 0.5,
+  "animation": {
+    "field": "Ez",
+    "planes": [
+      "xy",
+      "xz",
+      "yz"
+    ],
+    "positions": [
+      0.5,
+      0.5,
+      0.5
+    ],
+    "interval": 5
+  },
+  "objects": [
+    {
+      "kind": "Block",
+      "properties": {
+        "lower": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "upper": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "epsilon_r": 1.0,
+        "mu_r": 1.0,
+        "conductivity": 0.0
+      }
+    },
+    {
+      "kind": "Block",
+      "properties": {
+        "lower": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "upper": [
+          1.0,
+          0.5,
+          1.0
+        ],
+        "epsilon_r": 6.0,
+        "mu_r": 1.0,
+        "conductivity": 0.01
+      }
+    },
+    {
+      "kind": "Circle",
+      "properties": {
+        "center": [
+          0.5,
+          0.3
+        ],
+        "radius": 0.052920987,
+        "z0": 0.0,
+        "z1": 1.0,
+        "epsilon_r": 1.0,
+        "mu_r": 1.0,
+        "conductivity": 0.0
+      }
+    },
+    {
+      "kind": "Source & Detector",
+      "properties": {
+        "position": [
+          0.5,
+          0.6,
+          0.5
+        ],
+        "component": "Ex"
+      }
+    }
+  ]
+}
