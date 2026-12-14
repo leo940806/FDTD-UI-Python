@@ -12,9 +12,63 @@ import numpy as np
 
 import fdtd_ui
 from fdtd import C, COURANT, EPSILON0, MU0, FDTD, MaterialBlock, MaterialCircle, Point, cell_index
+from gpr import run_scan, scan_points
 
 
 class SceneTests(unittest.TestCase):
+    def test_scan_positions_and_validation(self):
+        grid = fdtd_ui.Grid((10, 10, 10))
+        anchor = Point((0.025, 0.035, 0.045), "Ex")
+        for axis, index in (("X", 0), ("Y", 1), ("Z", 2)):
+            points = scan_points(anchor, axis, 0.015, 0.05, 0.01, grid.shape, grid.spacing)
+            np.testing.assert_allclose([p.position[index] for p in points], [0.015, 0.025, 0.035, 0.045])
+            self.assertTrue(all(p.component == "Ex" for p in points))
+        reverse = scan_points(anchor, "Y", 0.055, 0.025, 0.01, grid.shape, grid.spacing)
+        np.testing.assert_allclose([p.position[1] for p in reverse], [0.055, 0.045, 0.035, 0.025])
+        for start, end, resolution in ((0.01, 0.01, 0.01), (0.01, 0.05, 0),
+                                       (0.01, 0.1, 0.01), (0.01, 0.05, 0.003),
+                                       (0.01, 0.05, float("nan")), (0.01, 0.02, 0.1)):
+            with self.subTest(start=start, end=end, resolution=resolution), self.assertRaises(ValueError):
+                scan_points(anchor, "X", start, end, resolution, grid.shape, grid.spacing)
+
+    def test_scan_reference_keeps_background_and_subtracts_independent_runs(self):
+        grid = fdtd_ui.Grid((10, 10, 10))
+        ground = MaterialBlock((0, 0, 0), (0.1, 0.1, 0.05), 6, 1, 0.01)
+        void = MaterialBlock((0.03, 0.03, 0.02), (0.06, 0.06, 0.04), 1, 1, 0)
+        target = MaterialCircle((0.075, 0.075), 0.015, 0.02, 0.04, 4, 1, 0)
+        points = scan_points(Point((0.025, 0.045, 0.065), "Ex"), "X", 0.025, 0.065,
+                             0.02, grid.shape, grid.spacing)
+        progress = []
+        times, result = run_scan(fdtd_ui.simulate, "Empty", (ground, void, target), (1, 2), points, 55,
+                                 threading.Event(), lambda *args: progress.append(args), grid)
+        self.assertEqual(result.shape, (3, 54))
+        for i, point in enumerate(points):
+            _, reference, _ = fdtd_ui.simulate("Empty", (ground,), (point,), (point,), 55,
+                                                threading.Event(), lambda *_: None, grid=grid)
+            t, measurement, _ = fdtd_ui.simulate("Empty", (ground, void, target), (point,), (point,), 55,
+                                                 threading.Event(), lambda *_: None, grid=grid)
+            np.testing.assert_array_equal(times, t)
+            np.testing.assert_array_equal(result[i], measurement[0].astype(float) - reference[0])
+        self.assertGreater(float(np.max(np.abs(result))), 1e-5)
+        self.assertEqual(progress[-1][:3], (3, 3, "Target"))
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(InterruptedError):
+            run_scan(fdtd_ui.simulate, "Empty", (ground, void), (1,), points, 5,
+                     cancelled, lambda *_: None, grid)
+        cancelled.clear()
+        phases = []
+        def cancel_during_reference(position, count, phase, done, total):
+            phases.append(phase)
+            cancelled.set()
+        with self.assertRaises(InterruptedError):
+            run_scan(fdtd_ui.simulate, "Empty", (ground, void), (1,), points, 10,
+                     cancelled, cancel_during_reference, grid)
+        self.assertEqual(phases, ["Reference"])
+        with self.assertRaises(ValueError):
+            run_scan(fdtd_ui.simulate, "Empty", (ground,), (), points, 5,
+                     threading.Event(), lambda *_: None, grid)
+
     def test_colocated_soft_source_pulse_returns_to_baseline(self):
         grid = fdtd_ui.Grid((16, 16, 16))
         for component in ("Ex", "Hx"):
@@ -266,6 +320,59 @@ class SceneTests(unittest.TestCase):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_gpr_scan_dialog_progress_and_radargram(self):
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            for variable in editor.grid_extents:
+                variable.set("0.1")
+            editor.apply_grid()
+            editor.steps.set("8")
+            anchor = Point((0.025, 0.025, 0.065), "Ex")
+            ground = MaterialBlock((0, 0, 0), (0.1, 0.1, 0.05), 6, 1, 0)
+            void = MaterialBlock((0.03, 0.03, 0.02), (0.06, 0.06, 0.04), 1, 1, 0)
+            editor.objects = [("Block", ground), ("Block", void), ("Source & Detector", anchor)]
+            root.update()
+            editor.open_gpr_scan()
+            dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+            entries = [w for w in dialog.winfo_children() if type(w) is tk.ttk.Entry]
+            for entry, value in zip(entries, ("0.015", "0.035", "0.01")):
+                entry.delete(0, "end")
+                entry.insert(0, value)
+            target_list = next(w for w in dialog.winfo_children() if isinstance(w, tk.Listbox))
+            target_list.selection_set(1)
+            button = next(w for w in dialog.winfo_children()
+                          if isinstance(w, tk.ttk.Button) and w.cget("text") == "Run GPR scan")
+            with patch.object(editor, "plot_radargram") as plot:
+                button.invoke()
+                editor.worker.join(timeout=20)
+                self.assertFalse(editor.worker.is_alive())
+                editor.poll()
+                plot.assert_called_once()
+            self.assertEqual(editor.status.get(), "GPR scan complete.")
+            axis, points, times, traces, _ = editor.last_radargram
+            self.assertEqual(axis, "X")
+            self.assertEqual(traces.shape, (3, 7))
+            self.assertEqual(str(editor.radargram_button.cget("state")), "normal")
+            editor.radargram_button.invoke()
+            root.update()
+            plot = next(w for w in root.winfo_children()
+                        if isinstance(w, tk.Toplevel) and w.title().startswith("GPR radargram"))
+            save = next(w for w in plot.winfo_children()
+                        if isinstance(w, tk.ttk.Button) and w.cget("text") == "Save radargram data")
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "radargram.npz"
+                with patch("fdtd_ui.filedialog.asksaveasfilename", return_value=str(path)):
+                    save.invoke()
+                with np.load(path, allow_pickle=False) as data:
+                    np.testing.assert_array_equal(data["traces"], traces)
+                    np.testing.assert_array_equal(data["times_s"], times)
+                    np.testing.assert_array_equal(data["positions_m"], [p.position for p in points])
+        finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
+            root.destroy()
+
     def test_save_select_reference_and_plot_difference(self):
         root = tk.Tk()
         try:

@@ -27,6 +27,7 @@ animation uses the selected scene; Save Slices writes a replayable NPZ file.
 The animation opens paused; drag its time slider or press Play.
 Play Last and Save Slices use the last completed run, even after scene edits.
 Plot Detector reopens the detector plot from the last completed run.
+GPR Scan moves a colocated source/detector and plots target-minus-background traces.
 Recordings remain in memory until saved and can be reopened with
 ``python fdtd.py --play <file.npz>``.
 Save Scene and Open Scene store and restore geometry and run settings as JSON.
@@ -58,6 +59,7 @@ from PIL import Image, ImageTk
 
 from fdtd import (BITMAP_DIR, COURANT, EPSILON0, SOURCE_MODEL, FDTD, MaterialBlock, MaterialCircle, Point,
                   SliceRecorder, cell_index, read_bitmap, show_slice_data)
+from gpr import run_scan, scan_points
 
 
 SHAPE = (100, 100, 50)
@@ -329,6 +331,7 @@ class Editor:
         self.worker: threading.Thread | None = None
         self.slice_data: dict[str, np.ndarray] | None = None
         self.last_detector_plot: tuple[np.ndarray, np.ndarray, tuple[Point, ...], bool] | None = None
+        self.last_radargram = None
         self.last_reference_data = None
         self.reference_data = None
         self.grid = Grid()
@@ -401,6 +404,10 @@ class Editor:
         self.plot_detector_button = ttk.Button(view_controls, text="Plot Detector",
                                                command=self.plot_detector, state="disabled")
         self.plot_detector_button.pack(side="right", padx=4)
+        ttk.Button(grid_panel, text="GPR Scan", command=self.open_gpr_scan).grid(row=1, column=6, padx=4)
+        self.radargram_button = ttk.Button(grid_panel, text="Plot Radargram",
+                                           command=self.plot_radargram, state="disabled")
+        self.radargram_button.grid(row=2, column=6, padx=4)
         animation_panel = ttk.LabelFrame(left, text="Wave animation (physical coordinates, metres)", padding=5)
         animation_panel.pack(side="bottom", fill="x")
         ttk.Label(animation_panel, text="Field").pack(side="left")
@@ -1064,6 +1071,174 @@ class Editor:
         self.canvas.create_text(left + width/2, top + height + 25, text=f"x (m): 0 to {size[0]:g}")
         self.canvas.create_text(15, top + height/2, text=f"y\n(m)\n0 to\n{size[1]:g}")
 
+    def open_gpr_scan(self) -> None:
+        if self.worker is not None and self.worker.is_alive():
+            messagebox.showerror("GPR scan", "A simulation is already running.", parent=self.root)
+            return
+        antennas = [obj for kind, obj in self.objects if kind == "Source & Detector" and isinstance(obj, Point)]
+        materials = [(kind, obj) for kind, obj in self.objects if isinstance(obj, (MaterialBlock, MaterialCircle))]
+        if not antennas or not materials:
+            messagebox.showerror("GPR scan", "Add a Source & Detector and at least one target material.",
+                                 parent=self.root)
+            return
+        window = tk.Toplevel(self.root)
+        window.title("GPR scan settings")
+        window.transient(self.root)
+        window.grab_set()
+        ttk.Label(window, text="Antenna (other point objects are ignored)").grid(row=0, column=0, sticky="w")
+        antenna = ttk.Combobox(window, state="readonly", width=40,
+                              values=[f"{i + 1}: {p.component} {p.position}" for i, p in enumerate(antennas)])
+        antenna.current(0)
+        antenna.grid(row=0, column=1, columnspan=2, sticky="ew")
+        ttk.Label(window, text="Scan direction").grid(row=1, column=0, sticky="w")
+        axis = ttk.Combobox(window, values=("X", "Y", "Z"), state="readonly", width=8)
+        axis.set("X")
+        axis.grid(row=1, column=1, sticky="w")
+        fields = {}
+        for row, (name, value) in enumerate((("Start (m)", antennas[0].position[0]),
+                                             ("End (m)", self.grid.size[0] - self.grid.spacing[0] / 2),
+                                             ("Resolution (m)", self.grid.spacing[0])), 2):
+            ttk.Label(window, text=name).grid(row=row, column=0, sticky="w")
+            var = tk.StringVar(value=f"{value:.8g}")
+            ttk.Entry(window, textvariable=var, width=15).grid(row=row, column=1, sticky="w")
+            fields[name] = var
+        ttk.Label(window, text="Select target materials (Ctrl-click for multiple).\n"
+                  "All other materials remain in the reference scene.", justify="left").grid(
+                      row=5, column=0, columnspan=3, sticky="w", pady=5)
+        targets = tk.Listbox(window, selectmode="extended", exportselection=False, height=6, width=58)
+        targets.grid(row=6, column=0, columnspan=3, sticky="ew")
+        for i, (kind, obj) in enumerate(materials):
+            targets.insert("end", f"{i + 1}. {kind} {obj.lower} - {obj.upper}")
+        preview = tk.StringVar()
+        ttk.Label(window, textvariable=preview, wraplength=500).grid(row=7, column=0, columnspan=3, sticky="w")
+
+        def settings():
+            selected = antenna.current()
+            if selected < 0:
+                raise ValueError("Choose a Source & Detector.")
+            points = scan_points(antennas[selected], axis.get(),
+                                 float(fields["Start (m)"].get()), float(fields["End (m)"].get()),
+                                 float(fields["Resolution (m)"].get()), self.grid.shape, self.grid.spacing)
+            return points
+
+        def update_preview(*_):
+            try:
+                points = settings()
+                preview.set(f"{len(points)} positions; {2 * len(points)} simulations. "
+                            f"Last position: {points[-1].position}.")
+            except ValueError as exc:
+                preview.set(str(exc))
+
+        def begin():
+            try:
+                self.require_applied_grid()
+                nt = int(self.steps.get())
+                if nt < 3:
+                    raise ValueError("Time samples must be at least 3.")
+                points = settings()
+                selected = tuple(int(i) for i in targets.curselection())
+                if not selected:
+                    raise ValueError("Select at least one target material.")
+                mode, grid = self.mode.get(), self.grid
+                validate_mode_grid(mode, grid)
+                blocks = tuple(obj for _, obj in materials)
+                for block in blocks:
+                    validate_block(block, grid)
+                for point in points:
+                    validate_point(point, grid)
+            except ValueError as exc:
+                messagebox.showerror("Invalid GPR scan", str(exc), parent=window)
+                return
+            pml = min(grid.shape) // 4
+            estimated = math.prod(n + 2 * pml for n in grid.shape) * 36 * np.dtype(np.float32).itemsize
+            if estimated >= 512 * 1024**2 and not messagebox.askyesno(
+                    "Large grid", f"Field and material arrays alone require roughly "
+                    f"{estimated / 1024**3:.1f} GiB per simulation. Continue?", parent=window):
+                return
+            self.cancel.clear()
+            self.run_button.config(state="disabled")
+            self.cancel_button.config(state="normal")
+            self.status.set("Initialising GPR scan...")
+            scan_axis = axis.get()
+
+            def worker():
+                try:
+                    times, traces = run_scan(
+                        simulate, mode, blocks, selected, points, nt, self.cancel,
+                        lambda i, n, phase, done, total: self.messages.put(
+                            ("gpr_progress", i, n, phase, done, total)), grid)
+                    self.messages.put(("gpr_done", scan_axis, points, times, traces, grid))
+                except (ValueError, OSError, MemoryError, FloatingPointError, InterruptedError) as exc:
+                    self.messages.put(("error", str(exc)))
+                except Exception:
+                    self.messages.put(("error", traceback.format_exc()))
+
+            self.worker = threading.Thread(target=worker, daemon=True)
+            self.worker.start()
+            window.destroy()
+
+        for var in fields.values():
+            var.trace_add("write", update_preview)
+        axis.bind("<<ComboboxSelected>>", update_preview)
+        antenna.bind("<<ComboboxSelected>>", update_preview)
+        ttk.Button(window, text="Run GPR scan", command=begin).grid(row=8, column=0, pady=8)
+        ttk.Button(window, text="Cancel", command=window.destroy).grid(row=8, column=1, pady=8)
+        update_preview()
+
+    def plot_radargram(self) -> None:
+        if self.last_radargram is None:
+            messagebox.showerror("No radargram", "Run a GPR scan first.", parent=self.root)
+            return
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+        from matplotlib.figure import Figure
+
+        axis, points, times, traces, grid = self.last_radargram
+        raw_traces = traces
+        coordinates = np.array([p.position["XYZ".index(axis)] for p in points])
+        sample_times = times + ((times[1] - times[0]) / 2 if points[0].component.startswith("H") else 0)
+        if coordinates[0] > coordinates[-1]:
+            coordinates, traces = coordinates[::-1], traces[::-1]
+        x_edges = np.r_[coordinates[0] - (coordinates[1] - coordinates[0]) / 2,
+                        (coordinates[:-1] + coordinates[1:]) / 2,
+                        coordinates[-1] + (coordinates[-1] - coordinates[-2]) / 2]
+        t_ns = sample_times * 1e9
+        t_edges = np.r_[t_ns[0] - (t_ns[1] - t_ns[0]) / 2,
+                        (t_ns[:-1] + t_ns[1:]) / 2,
+                        t_ns[-1] + (t_ns[-1] - t_ns[-2]) / 2]
+        window = tk.Toplevel(self.root)
+        window.title("GPR radargram - target minus reference")
+        def save_radargram():
+            path = filedialog.asksaveasfilename(parent=window, defaultextension=".npz",
+                                                 filetypes=[("Radargram NPZ", "*.npz")],
+                                                 confirmoverwrite=False)
+            if not path:
+                return
+            try:
+                with Path(path).open("xb") as output:
+                    np.savez_compressed(output, axis=axis, positions_m=[p.position for p in points],
+                                        component=points[0].component, times_s=times, traces=raw_traces,
+                                        grid_shape=grid.shape, spacing_m=grid.spacing)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Cannot save radargram", str(exc), parent=window)
+
+        ttk.Button(window, text="Save radargram data", command=save_radargram).pack()
+        fig = Figure(figsize=(8, 6))
+        ax = fig.subplots()
+        limit = float(np.max(np.abs(traces)))
+        if limit == 0:
+            limit = 1.0
+        image = ax.pcolormesh(x_edges, t_edges, traces.T, cmap="seismic",
+                              vmin=-limit, vmax=limit, shading="flat")
+        ax.invert_yaxis()
+        ax.set_xlabel(f"{axis} position (m)")
+        ax.set_ylabel("Time (ns; MATLAB time index convention)")
+        fig.colorbar(image, ax=ax, label=f"{points[0].component} difference")
+        fig.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=window)
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        NavigationToolbar2Tk(canvas, window)
+        canvas.draw()
+
     def start(self) -> None:
         if self.worker is not None and self.worker.is_alive():
             return
@@ -1140,6 +1315,16 @@ class Editor:
                 message = self.messages.get_nowait()
                 if message[0] == "progress":
                     self.status.set(f"Simulation: {message[1]} / {message[2]} steps")
+                elif message[0] == "gpr_progress":
+                    self.status.set(f"GPR {message[3]}: position {message[1]}/{message[2]}, "
+                                    f"step {message[4]}/{message[5]}")
+                elif message[0] == "gpr_done":
+                    self.run_button.config(state="normal")
+                    self.cancel_button.config(state="disabled")
+                    self.status.set("GPR scan complete.")
+                    self.last_radargram = (message[1], message[2], message[3], message[4], message[5])
+                    self.radargram_button.config(state="normal")
+                    self.plot_radargram()
                 elif message[0] == "error":
                     self.run_button.config(state="normal")
                     self.cancel_button.config(state="disabled")

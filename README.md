@@ -82,6 +82,36 @@ make sure unchanged objects and the rest of the background are appropriate.
 The reference is the scene you ran, not an automatically generated air scene.
 The difference is a scattered-field estimate, not calibrated S11.
 
+### GPR line scan
+
+1. Add the background material (for example concrete) first, then add the
+   target blocks or circles afterward. Later objects override earlier ones.
+2. Place a **Source & Detector**. Its component and the two coordinates
+   perpendicular to the scan remain fixed.
+3. Select **GPR Scan**, choose the antenna and X, Y or Z direction, then
+   enter start, end and positive resolution in metres. The displayed count
+   and last position update as you edit; the endpoint is included only when
+   reached by the resolution. Reverse scans are supported.
+4. Select one or more material objects as targets (Ctrl-click for multiple).
+   All unselected objects and the base remain in the reference scene. Run
+   the scan; **Cancel** stops it between solver steps.
+
+Each position uses two independent simulations: reference without the
+selected targets, then the full scene. Other sources and detectors and the
+single-run reference setting are ignored. The plot shows only target minus
+reference, with position horizontally and time increasing downward.
+Points map to containing cells; requested positions must map to distinct
+cells. **Plot Radargram** reopens the last completed scan; **Save radargram
+data** writes the difference traces, times, positions, component and grid
+to an NPZ file. Failed or cancelled scans leave the previous result intact.
+
+This is an illustrative point-source field difference, not a physical antenna
+model or calibrated S11. It includes all changes caused by adding the targets,
+including multiple scattering. The vertical axis is time, not depth, and the
+source pulse delay must be considered when interpreting reflections. Existing
+circles are vertical cylinders, not horizontal pipes. Large scans can take a
+long time: N positions require 2N full 3D runs.
+
 Use **Save Scene** and **Open Scene** to save and restore geometry and run
 settings as JSON. PCB scenes reference the bitmap files rather than embedding
 them. A saved slice archive can be replayed without running a simulation:
