@@ -48,6 +48,15 @@ Tcl/Tk component of your Python installation.
    coordinates use x0 and y0; its radius can also be edited in the panel. Select a material
    preset and **Assign Material**, or enter custom values. Use **Apply to
    selected object** to apply property edits.
+   Select **Splash** and click the XY view to create a randomized set of
+   material cells at the current view z. Set the splash diameter in grid cells
+   and fill percentage beside the canvas instructions; 100% fills the circle,
+   while lower percentages select unique cells at random. A 0% fill creates no
+   object. Select a splash and use the same material controls to assign or edit
+   its material. Each splash occupies one grid cell in z.
+   Right-click an object on the canvas or in the object list to select it.
+   The properties panel shows only fields that apply to the selected object
+   type; use **Apply to selected object** to save edits.
    Select **3D View** to open a rotatable, zoomable view of the domain, blocks,
    cylinders, sources and detectors. It updates as you edit; creation and editing
    remain in the XY view. Orange markers indicate sources and green markers
@@ -85,7 +94,7 @@ The difference is a scattered-field estimate, not calibrated S11.
 ### GPR line scan
 
 1. Add the background material (for example concrete) first, then add the
-   target blocks or circles afterward. Later objects override earlier ones.
+   target blocks, circles, or splashes afterward. Later objects override earlier ones.
 2. Place a **Source & Detector**. Its component and the two coordinates
    perpendicular to the scan remain fixed.
 3. Select **GPR Scan**, choose the antenna and X, Y or Z direction, then

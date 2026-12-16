@@ -80,6 +80,15 @@ class MaterialCircle:
         return (self.center[0] + self.radius, self.center[1] + self.radius, self.z1)
 
 
+@dataclass(frozen=True)
+class MaterialSplash:
+    """Material assigned to a fixed set of physical grid-cell centres."""
+    cells: tuple[tuple[float, float, float], ...]
+    epsilon_r: float
+    mu_r: float
+    conductivity: float
+
+
 def circle_mask(block: MaterialCircle, shape: tuple[int, int, int],
                 spacing: tuple[float, float, float],
                 x_slice: slice, y_slice: slice) -> np.ndarray:
@@ -130,7 +139,7 @@ class FDTD:
         pml_fraction: float = 0.5,
         fr4_thickness: int = 6,
         *,
-        blocks: tuple[MaterialBlock | MaterialCircle, ...] = (),
+        blocks: tuple[MaterialBlock | MaterialCircle | MaterialSplash, ...] = (),
         sources: tuple[Point, ...] | None = None,
     ) -> None:
         self.nx_inner, self.ny_inner, self.nz_inner = inner_shape
@@ -228,6 +237,36 @@ class FDTD:
                     raise ValueError("Two sources cannot occupy the same field component and cell.")
                 self.point_sources.append((component, index))
         for block in blocks:
+            if isinstance(block, MaterialSplash):
+                if not block.cells:
+                    raise ValueError("Splash must contain at least one grid cell.")
+                values = (block.epsilon_r, block.mu_r, block.conductivity)
+                if not all(math.isfinite(v) for v in values):
+                    raise ValueError("Splash material properties must be finite.")
+                if (block.epsilon_r <= 0 or block.mu_r <= 0
+                        or block.epsilon_r * block.mu_r < COURANT**2):
+                    raise ValueError("Splash requires positive epsilon_r and mu_r with epsilon_r * mu_r >= 0.64 for the current CFL timestep.")
+                if block.conductivity < 0:
+                    raise ValueError("Splash conductivity cannot be negative.")
+                indices = []
+                for position in block.cells:
+                    if len(position) != 3:
+                        raise ValueError("Each splash cell must have three coordinates.")
+                    indices.append(tuple(
+                        p + cell_index(value, n, d)
+                        for value, n, d in zip(position, inner_shape, spacing)
+                    ))
+                if len(set(indices)) != len(indices):
+                    raise ValueError("Splash cells must map to distinct grid cells.")
+                x_indices, y_indices, z_indices = zip(*indices)
+                with np.errstate(over="raise", invalid="raise"):
+                    epsilon[x_indices, y_indices, z_indices] = block.epsilon_r * EPSILON0
+                    mu[x_indices, y_indices, z_indices] = block.mu_r * MU0
+                    sigma_mat[x_indices, y_indices, z_indices] = block.conductivity
+                if (np.any(epsilon[x_indices, y_indices, z_indices] <= 0)
+                        or np.any(mu[x_indices, y_indices, z_indices] <= 0)):
+                    raise ValueError("Splash material properties are too small for the solver's float32 precision.")
+                continue
             if isinstance(block, MaterialCircle):
                 if (len(block.center) != 2 or not math.isfinite(block.radius)
                         or block.radius <= 0):

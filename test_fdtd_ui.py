@@ -11,7 +11,8 @@ from unittest.mock import patch
 import numpy as np
 
 import fdtd_ui
-from fdtd import C, COURANT, EPSILON0, MU0, FDTD, MaterialBlock, MaterialCircle, Point, cell_index
+from fdtd import (C, COURANT, EPSILON0, MU0, FDTD, MaterialBlock, MaterialCircle,
+                  MaterialSplash, Point, cell_index)
 from gpr import run_scan, scan_points
 
 
@@ -97,6 +98,43 @@ class SceneTests(unittest.TestCase):
         np.testing.assert_array_equal(updates[-1][2], times)
         np.testing.assert_array_equal(np.stack([update[3] for update in updates]), traces)
         np.testing.assert_array_equal(traces, np.ones((3, 4)))
+
+    def test_splash_cell_pattern_fill_and_material_assignment(self):
+        grid = fdtd_ui.Grid((20, 20, 10), (0.01, 0.01, 0.01))
+        with patch("fdtd_ui.random.sample", side_effect=lambda values, count: list(values)[:count]):
+            empty = fdtd_ui.create_splash_cells((0.105, 0.105), 0.045, 10, 0, grid)
+            half = fdtd_ui.create_splash_cells((0.105, 0.105), 0.045, 10, 50, grid)
+            full = fdtd_ui.create_splash_cells((0.105, 0.105), 0.045, 10, 100, grid)
+        self.assertEqual(empty, ())
+        self.assertEqual(len(half), int(math.floor(len(full) * 0.5 + 0.5)))
+        self.assertEqual(len(set(full)), len(full))
+        self.assertEqual({cell[2] for cell in full}, {0.045})
+        full_indices = fdtd_ui.splash_cell_indices(MaterialSplash(full, 80, 1, 0.005), grid)
+        self.assertTrue(all((i - 10) ** 2 + (j - 10) ** 2 <= 25
+                            for i, j, _ in full_indices))
+
+        splash = MaterialSplash(half, 80, 1, 0.005)
+        fdtd_ui.validate_splash(splash, grid)
+        simulation = FDTD(None, None, grid.shape, grid.spacing, blocks=(splash,), sources=())
+        p = simulation.pml
+        for i, j, k in fdtd_ui.splash_cell_indices(splash, grid):
+            self.assertAlmostEqual(float(simulation.material[0][p+i, p+j, p+k]) / EPSILON0, 80, places=5)
+            self.assertAlmostEqual(float(simulation.material[2][p+i, p+j, p+k]), 0.005, places=6)
+
+        with self.assertRaises(ValueError):
+            fdtd_ui.validate_splash(MaterialSplash(((0.005, 0.005, 0.005),
+                                                    (0.006, 0.006, 0.006)), 80, 1, 0), grid)
+        with self.assertRaises(ValueError):
+            fdtd_ui.validate_splash(MaterialSplash(((0.205, 0.005, 0.005),), 80, 1, 0), grid)
+
+    def test_splash_round_trips_in_scene_data(self):
+        grid = fdtd_ui.Grid((10, 10, 10), (0.01, 0.01, 0.01))
+        splash = MaterialSplash(((0.025, 0.035, 0.045), (0.035, 0.035, 0.045)), 80, 1, 0.005)
+        document = fdtd_ui.scene_data(
+            "Empty", [("Splash", splash)], 8, 0.045,
+            fdtd_ui.SliceSettings("Ez", ("xy",), (0.045,), 1), grid)
+        parsed = fdtd_ui.parse_scene(json.loads(json.dumps(document)))
+        self.assertEqual(parsed[1], [("Splash", splash)])
 
     def test_colocated_soft_source_pulse_returns_to_baseline(self):
         grid = fdtd_ui.Grid((16, 16, 16))
@@ -349,6 +387,46 @@ class SceneTests(unittest.TestCase):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_properties_follow_object_kind_and_right_click_selection(self):
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            editor.objects = [
+                ("Block", MaterialBlock((0.1, 0.1, 0.1), (0.2, 0.2, 0.2), 4, 1, 0)),
+                ("Circle", MaterialCircle((0.5, 0.5), 0.05, 0.1, 0.3, 4, 1, 0)),
+                ("Source", Point((0.8, 0.8, 0.2), "Ex")),
+            ]
+            editor.update_list()
+            root.update()
+
+            editor.select_object(0)
+            root.update()
+            self.assertTrue(editor.property_fields["x1"][1].winfo_ismapped())
+            self.assertFalse(editor.property_fields["radius"][1].winfo_ismapped())
+            self.assertFalse(editor.property_fields["component"][1].winfo_ismapped())
+
+            left, top, width, height = editor.bounds()
+            x = int(left + 0.5 * width)
+            y = int(top + (1 - 0.5) * height)
+            editor.canvas.event_generate("<Button-3>", x=x, y=y)
+            root.update()
+            self.assertEqual(editor.selected, 1)
+            self.assertTrue(editor.property_fields["radius"][1].winfo_ismapped())
+            self.assertFalse(editor.property_fields["x1"][1].winfo_ismapped())
+            self.assertFalse(editor.property_fields["component"][1].winfo_ismapped())
+
+            row = editor.listbox.bbox(2)
+            editor.listbox.event_generate("<Button-3>", x=row[0] + 4, y=row[1] + row[3] // 2)
+            root.update()
+            self.assertEqual(editor.selected, 2)
+            self.assertTrue(editor.property_fields["component"][1].winfo_ismapped())
+            self.assertFalse(editor.property_fields["epsilon_r"][1].winfo_ismapped())
+            self.assertFalse(editor.material_row.winfo_ismapped())
+        finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
+            root.destroy()
+
     def test_gpr_scan_dialog_progress_and_radargram(self):
         root = tk.Tk()
         try:
@@ -403,6 +481,35 @@ class DesktopTests(unittest.TestCase):
                     np.testing.assert_array_equal(data["traces"], traces)
                     np.testing.assert_array_equal(data["times_s"], times)
                     np.testing.assert_array_equal(data["positions_m"], [p.position for p in points])
+        finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
+            root.destroy()
+
+    def test_splash_tool_click_generation_and_material_assignment(self):
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            root.update()
+            editor.tool.set("Splash")
+            editor.splash_diameter.set("4")
+            editor.splash_fill.set("100")
+            left, top, width, height = editor.bounds()
+            x, y = int(left + 0.5 * width), int(top + 0.5 * height)
+            editor.canvas.event_generate("<ButtonPress-1>", x=x, y=y)
+            editor.canvas.event_generate("<ButtonRelease-1>", x=x, y=y)
+            root.update()
+            self.assertEqual(editor.objects[0][0], "Splash")
+            splash = editor.objects[0][1]
+            self.assertIsInstance(splash, MaterialSplash)
+            self.assertEqual(len(splash.cells), 13)
+            self.assertEqual(splash.epsilon_r, 4.2)
+            self.assertEqual(str(editor.splash_diameter.get()), "4")
+            self.assertIn("one cell thick", editor.status.get())
+            editor.material_choice.set("Water")
+            editor.choose_material()
+            editor.assign_material()
+            self.assertEqual(editor.objects[0][1].epsilon_r, 80)
         finally:
             for timer in root.tk.call("after", "info"):
                 root.after_cancel(timer)

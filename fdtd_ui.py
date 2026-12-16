@@ -47,6 +47,7 @@ import math
 import hashlib
 import json
 import queue
+import random
 import threading
 import tkinter as tk
 import traceback
@@ -57,8 +58,8 @@ from tkinter import filedialog, messagebox, ttk
 import numpy as np
 from PIL import Image, ImageTk
 
-from fdtd import (BITMAP_DIR, COURANT, EPSILON0, SOURCE_MODEL, FDTD, MaterialBlock, MaterialCircle, Point,
-                  SliceRecorder, cell_index, read_bitmap, show_slice_data)
+from fdtd import (BITMAP_DIR, COURANT, EPSILON0, SOURCE_MODEL, FDTD, MaterialBlock, MaterialCircle,
+                  MaterialSplash, Point, SliceRecorder, cell_index, read_bitmap, show_slice_data)
 from gpr import run_scan, scan_points
 
 
@@ -155,6 +156,60 @@ def validate_block(block: MaterialBlock | MaterialCircle, grid: Grid = Grid()) -
         raise ValueError("Conductivity cannot be negative.")
 
 
+def validate_splash(splash: MaterialSplash, grid: Grid = Grid()) -> None:
+    if not splash.cells:
+        raise ValueError("Splash must contain at least one grid cell.")
+    if not all(math.isfinite(value) for value in
+               (splash.epsilon_r, splash.mu_r, splash.conductivity)):
+        raise ValueError("Splash material properties must be finite.")
+    if splash.epsilon_r <= 0 or splash.mu_r <= 0 or splash.epsilon_r * splash.mu_r < COURANT**2:
+        raise ValueError("Require positive epsilon_r and mu_r with epsilon_r * mu_r >= 0.64 for the timestep.")
+    if splash.conductivity < 0:
+        raise ValueError("Conductivity cannot be negative.")
+    indices = splash_cell_indices(splash, grid)
+    if len(set(indices)) != len(indices):
+        raise ValueError("Splash cells must map to distinct grid cells.")
+
+
+def splash_cell_indices(splash: MaterialSplash, grid: Grid) -> tuple[tuple[int, int, int], ...]:
+    indices = []
+    for cell in splash.cells:
+        if len(cell) != 3:
+            raise ValueError("Each splash cell must have three coordinates.")
+        indices.append(tuple(cell_index(value, n, d)
+                             for value, n, d in zip(cell, grid.shape, grid.spacing)))
+    return tuple(indices)
+
+
+def create_splash_cells(center: tuple[float, float], z: float, diameter: int, fill_percent: int,
+                        grid: Grid = Grid()) -> tuple[tuple[float, float, float], ...]:
+    if not isinstance(diameter, int) or isinstance(diameter, bool) or diameter < 1:
+        raise ValueError("Splash diameter must be a positive number of grid cells.")
+    if not isinstance(fill_percent, int) or isinstance(fill_percent, bool) or not 0 <= fill_percent <= 100:
+        raise ValueError("Splash fill must be an integer percentage from 0 to 100.")
+    center_indices = tuple(
+        cell_index(min(value, count * spacing - spacing / 2), count, spacing)
+        for value, count, spacing in zip(center, grid.shape, grid.spacing[:2])
+    )
+    z_index = cell_index(z, grid.shape[2], grid.spacing[2])
+    radius = diameter / 2
+    x_min = max(0, math.ceil(center_indices[0] - radius))
+    x_max = min(grid.shape[0] - 1, math.floor(center_indices[0] + radius))
+    y_min = max(0, math.ceil(center_indices[1] - radius))
+    y_max = min(grid.shape[1] - 1, math.floor(center_indices[1] + radius))
+    candidates = [
+        (i, j, z_index)
+        for i in range(x_min, x_max + 1)
+        for j in range(y_min, y_max + 1)
+        if math.hypot(i - center_indices[0], j - center_indices[1]) <= radius
+    ]
+    count = int(math.floor(len(candidates) * fill_percent / 100 + 0.5))
+    selected = sorted(random.sample(candidates, count))
+    return tuple(tuple((index + 0.5) * spacing
+                       for index, spacing in zip(cell, grid.spacing))
+                 for cell in selected)
+
+
 def validate_slices(settings: SliceSettings, grid: Grid = Grid()) -> None:
     if settings.field not in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
         raise ValueError("Choose a valid animation field.")
@@ -169,14 +224,14 @@ def validate_slices(settings: SliceSettings, grid: Grid = Grid()) -> None:
         cell_index(position, grid.shape[axis], grid.spacing[axis])
 
 
-def scene_data(mode: str, objects: list[tuple[str, MaterialBlock | MaterialCircle | Point]], nt: int,
+def scene_data(mode: str, objects: list[tuple[str, MaterialBlock | MaterialCircle | MaterialSplash | Point]], nt: int,
                view_z: float, slices: SliceSettings, grid: Grid = Grid()) -> dict:
     return {"version": 1, "mode": mode, "grid_shape": grid.shape, "spacing_m": grid.spacing,
             "time_samples": nt, "view_z_m": view_z, "animation": asdict(slices),
             "objects": [{"kind": kind, "properties": asdict(obj)} for kind, obj in objects]}
 
 
-def parse_scene(data: object) -> tuple[str, list[tuple[str, MaterialBlock | MaterialCircle | Point]], int, float, SliceSettings, Grid]:
+def parse_scene(data: object) -> tuple[str, list[tuple[str, MaterialBlock | MaterialCircle | MaterialSplash | Point]], int, float, SliceSettings, Grid]:
     try:
         if not isinstance(data, dict) or data["version"] != 1:
             raise ValueError("Unsupported scene format or version.")
@@ -214,6 +269,11 @@ def parse_scene(data: object) -> tuple[str, list[tuple[str, MaterialBlock | Mate
                                      float(props["radius"]), float(props["z0"]), float(props["z1"]),
                                      float(props["epsilon_r"]), float(props["mu_r"]), float(props["conductivity"]))
                 validate_block(obj, grid)
+            elif kind == "Splash":
+                obj = MaterialSplash(tuple(tuple(float(v) for v in cell) for cell in props["cells"]),
+                                     float(props["epsilon_r"]), float(props["mu_r"]),
+                                     float(props["conductivity"]))
+                validate_splash(obj, grid)
             elif kind in ("Source", "Detector", "Source & Detector"):
                 obj = Point(tuple(float(v) for v in props["position"]), props["component"])
                 validate_point(obj, grid)
@@ -225,7 +285,7 @@ def parse_scene(data: object) -> tuple[str, list[tuple[str, MaterialBlock | Mate
         raise ValueError(f"Malformed scene: {exc}") from exc
 
 
-def build_simulation(mode: str, blocks: tuple[MaterialBlock | MaterialCircle, ...],
+def build_simulation(mode: str, blocks: tuple[MaterialBlock | MaterialCircle | MaterialSplash, ...],
                      sources: tuple[Point, ...], grid: Grid = Grid()) -> FDTD:
     validate_mode_grid(mode, grid)
     if mode == "PCB":
@@ -238,7 +298,7 @@ def build_simulation(mode: str, blocks: tuple[MaterialBlock | MaterialCircle, ..
     return FDTD(substrate, layout, grid.shape, grid.spacing, blocks=blocks, sources=sources)
 
 
-def simulate(mode: str, blocks: tuple[MaterialBlock | MaterialCircle, ...], sources: tuple[Point, ...],
+def simulate(mode: str, blocks: tuple[MaterialBlock | MaterialCircle | MaterialSplash, ...], sources: tuple[Point, ...],
              detectors: tuple[Point, ...], nt: int, cancel: threading.Event,
              report, slices: SliceSettings | None = None, grid: Grid = Grid()
              ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray] | None]:
@@ -318,7 +378,7 @@ class Editor:
         self.root = root
         root.title("FDTD geometry editor")
         root.geometry("1220x780")
-        self.objects: list[tuple[str, MaterialBlock | MaterialCircle | Point]] = []
+        self.objects: list[tuple[str, MaterialBlock | MaterialCircle | MaterialSplash | Point]] = []
         self.selected: int | None = None
         self.drag_start: tuple[float, float] | None = None
         self.circle_center: tuple[float, float] | None = None
@@ -347,6 +407,8 @@ class Editor:
         self.tool = tk.StringVar(value="Select")
         self.tool.trace_add("write", self.tool_changed)
         self.view_z = tk.StringVar(value="0.25")
+        self.splash_diameter = tk.StringVar(value="10")
+        self.splash_fill = tk.StringVar(value="50")
         self.steps = tk.StringVar(value="300")
         self.use_reference = tk.BooleanVar(value=False)
         self.reference_name = tk.StringVar(value="No reference selected")
@@ -373,7 +435,7 @@ class Editor:
                             state="readonly", width=8)
         base.pack(side="left", padx=4)
         base.bind("<<ComboboxSelected>>", self.on_base)
-        for name in ("Select", "Block", "Circle", "Source", "Detector", "Source & Detector"):
+        for name in ("Select", "Block", "Circle", "Splash", "Source", "Detector", "Source & Detector"):
             ttk.Radiobutton(toolbar, text=name, variable=self.tool, value=name).pack(side="left", padx=4)
         ttk.Label(toolbar, text="View z (m):").pack(side="left", padx=(18, 3))
         view = ttk.Entry(toolbar, textvariable=self.view_z, width=8)
@@ -403,7 +465,16 @@ class Editor:
         self.update_grid_summary()
         view_controls = ttk.Frame(left)
         view_controls.pack(fill="x")
-        ttk.Label(view_controls, text="Drag a block; click circle centre then radius; click to place points.").pack(side="left")
+        ttk.Label(view_controls, text="Drag blocks; click circle centre/radius; place points.").pack(side="left")
+        self.splash_controls = ttk.Frame(view_controls)
+        ttk.Label(self.splash_controls, text="Diameter (cells):").pack(side="left", padx=(8, 2))
+        self.splash_diameter_control = ttk.Spinbox(
+            self.splash_controls, from_=1, to=1000, textvariable=self.splash_diameter, width=4)
+        self.splash_diameter_control.pack(side="left")
+        ttk.Label(self.splash_controls, text="Fill (%):").pack(side="left", padx=(6, 2))
+        self.splash_fill_control = ttk.Spinbox(
+            self.splash_controls, from_=0, to=100, textvariable=self.splash_fill, width=4)
+        self.splash_fill_control.pack(side="left")
         ttk.Button(view_controls, text="3D View", command=self.open_3d_view).pack(side="right")
         self.plot_detector_button = ttk.Button(view_controls, text="Plot Detector",
                                                command=self.plot_detector, state="disabled")
@@ -441,47 +512,64 @@ class Editor:
         self.canvas.bind("<B1-Motion>", self.drag)
         self.canvas.bind("<Motion>", self.circle_preview)
         self.canvas.bind("<ButtonRelease-1>", self.release)
+        self.canvas.bind("<Button-3>", self.select_canvas_object)
 
         right = ttk.Frame(body, padding=(12, 0))
         right.pack(side="right", fill="y")
-        ttk.Label(right, text="Object properties (metres)", font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
-        form = ttk.Frame(right)
-        form.pack(fill="x", pady=5)
-        labels = [
-            ("x0 / x", "x0"), ("y0 / y", "y0"), ("x1", "x1"), ("y1", "y1"),
-            ("z0 / z", "z0"), ("z1", "z1"), ("Circle radius", "radius"),
-            ("Relative permittivity", "epsilon_r"),
-            ("Relative permeability", "mu_r"), ("Conductivity (S/m)", "conductivity"),
-            ("Field component", "component"),
-        ]
-        for row, (label, key) in enumerate(labels):
-            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=2)
+        self.property_title = tk.StringVar(value="Object properties")
+        ttk.Label(right, textvariable=self.property_title,
+                  font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
+        self.form = ttk.Frame(right)
+        self.form.pack(fill="x", pady=5)
+        field_labels = {
+            "x0": "x0 / x", "y0": "y0 / y", "x1": "x1", "y1": "y1",
+            "z0": "z0 / z", "z1": "z1", "radius": "Circle radius",
+            "epsilon_r": "Relative permittivity", "mu_r": "Relative permeability",
+            "conductivity": "Conductivity (S/m)", "component": "Field component",
+        }
+        self.property_fields = {}
+        for key, label in field_labels.items():
+            field_label = ttk.Label(self.form, text=label)
             if key == "component":
-                widget = ttk.Combobox(form, textvariable=self.values[key], state="readonly",
+                widget = ttk.Combobox(self.form, textvariable=self.values[key], state="readonly",
                                       values=("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"), width=12)
             else:
-                widget = ttk.Entry(form, textvariable=self.values[key], width=15)
-            widget.grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=2)
-        material_row = ttk.Frame(right)
-        material_row.pack(fill="x", pady=2)
-        ttk.Label(material_row, text="Material:").pack(side="left")
-        self.material_menu = ttk.Combobox(material_row, textvariable=self.material_choice,
+                widget = ttk.Entry(self.form, textvariable=self.values[key], width=15)
+            self.property_fields[key] = (field_label, widget)
+        self.property_prompt = ttk.Label(
+            self.form, text="Select a tool or choose an object to edit.", wraplength=300)
+        self.property_summary = ttk.Label(self.form, text="")
+        self.material_row = ttk.Frame(right)
+        ttk.Label(self.material_row, text="Material:").pack(side="left")
+        self.material_menu = ttk.Combobox(self.material_row, textvariable=self.material_choice,
                                           values=(*MATERIAL_PRESETS, "Custom"), state="readonly", width=10)
         self.material_menu.pack(side="left", padx=4)
         self.material_menu.bind("<<ComboboxSelected>>", self.choose_material)
-        self.assign_material_button = ttk.Button(material_row, text="Assign Material", command=self.assign_material)
+        self.assign_material_button = ttk.Button(
+            self.material_row, text="Assign Material", command=self.assign_material)
         self.assign_material_button.pack(side="left")
-        ttk.Label(right, text="Presets are examples; edit values for your material.\n"
-                  "No dispersion; iron uses mu_r=1 as a placeholder.\n"
-                  "Metal skin depth may be unresolved on the grid.",
-                  justify="left", wraplength=310).pack(anchor="w")
-        ttk.Button(right, text="Add using properties", command=self.add_using_form).pack(fill="x", pady=2)
-        ttk.Button(right, text="Apply to selected object", command=self.apply_selected).pack(fill="x", pady=2)
-        ttk.Button(right, text="Delete selected object", command=self.delete_selected).pack(fill="x", pady=2)
+        self.material_help = ttk.Label(
+            right, text="Presets are examples; edit values for your material.\n"
+            "No dispersion; iron uses mu_r=1 as a placeholder.\n"
+            "Metal skin depth may be unresolved on the grid.",
+            justify="left", wraplength=310)
+        self.property_actions = ttk.Frame(right)
+        self.add_button = ttk.Button(self.property_actions, text="Add using properties",
+                                     command=self.add_using_form)
+        self.apply_button = ttk.Button(self.property_actions, text="Apply to selected object",
+                                       command=self.apply_selected)
+        self.delete_button = ttk.Button(self.property_actions, text="Delete selected object",
+                                        command=self.delete_selected)
+        self.add_button.grid(row=0, column=0, sticky="ew", pady=2)
+        self.apply_button.grid(row=1, column=0, sticky="ew", pady=2)
+        self.delete_button.grid(row=2, column=0, sticky="ew", pady=2)
+        self.property_actions.columnconfigure(0, weight=1)
+        self.property_actions.pack(fill="x")
         ttk.Label(right, text="Objects (later blocks override earlier blocks)").pack(anchor="w", pady=(8, 2))
         self.listbox = tk.Listbox(right, height=4, width=38, exportselection=False)
         self.listbox.pack(fill="both", expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.select_list)
+        self.listbox.bind("<Button-3>", self.select_list_object)
         row = ttk.Frame(right)
         row.pack(fill="x", pady=(8, 0))
         ttk.Label(row, text="Time samples:").pack(side="left")
@@ -503,6 +591,7 @@ class Editor:
                   "Blocks use cell centres; circles include centres on their boundary.",
                   justify="left", wraplength=310).pack(anchor="w", pady=8)
         ttk.Label(root, textvariable=self.status, relief="sunken", anchor="w").pack(fill="x")
+        self.update_property_panel()
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(100, self.poll)
 
@@ -514,6 +603,70 @@ class Editor:
         if not math.isfinite(value):
             raise ValueError(f"{name} must be finite.")
         return value
+
+    def update_property_panel(self) -> None:
+        selected = self.selected is not None
+        kind = self.objects[self.selected][0] if selected else self.tool.get()
+        fields_by_kind = {
+            "Block": ("x0", "y0", "x1", "y1", "z0", "z1", *MATERIAL_FIELDS),
+            "Circle": ("x0", "y0", "z0", "z1", "radius", *MATERIAL_FIELDS),
+            "Splash": MATERIAL_FIELDS,
+            "Source": ("x0", "y0", "z0", "component"),
+            "Detector": ("x0", "y0", "z0", "component"),
+            "Source & Detector": ("x0", "y0", "z0", "component"),
+        }
+        for label, widget in self.property_fields.values():
+            label.grid_remove()
+            widget.grid_remove()
+        self.property_prompt.grid_remove()
+        self.property_summary.grid_remove()
+        for row, key in enumerate(fields_by_kind.get(kind, ())):
+            label, widget = self.property_fields[key]
+            label.grid(row=row, column=0, sticky="w", pady=2)
+            widget.grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=2)
+        if kind not in fields_by_kind:
+            self.property_prompt.grid(row=0, column=0, columnspan=2, sticky="w")
+            self.property_title.set("Object properties")
+        else:
+            self.property_title.set(f"{'Selected' if selected else 'New'} {kind} properties")
+        self.form.columnconfigure(1, weight=1)
+
+        material_kind = kind in ("Block", "Circle", "Splash")
+        if material_kind:
+            if not self.material_row.winfo_manager():
+                self.material_row.pack(fill="x", pady=2, before=self.property_actions)
+            if not self.material_help.winfo_manager():
+                self.material_help.pack(anchor="w", before=self.property_actions)
+        else:
+            self.material_row.pack_forget()
+            self.material_help.pack_forget()
+        if selected and material_kind:
+            if not self.assign_material_button.winfo_manager():
+                self.assign_material_button.pack(side="left")
+        else:
+            self.assign_material_button.pack_forget()
+
+        if selected and kind == "Splash":
+            splash = self.objects[self.selected][1]
+            if isinstance(splash, MaterialSplash):
+                self.property_summary.configure(
+                    text=f"{len(splash.cells)} cells; fixed to its generated grid pattern.")
+                self.property_summary.grid(
+                    row=len(fields_by_kind[kind]), column=0, columnspan=2, sticky="w", pady=2)
+
+        self.add_button.grid_remove()
+        self.apply_button.grid_remove()
+        self.delete_button.grid_remove()
+        if selected:
+            self.apply_button.grid()
+            self.delete_button.grid()
+        if kind in ("Block", "Circle", "Source", "Detector", "Source & Detector"):
+            self.add_button.grid()
+
+        if not self.splash_controls.winfo_manager() and kind == "Splash" and not selected:
+            self.splash_controls.pack(side="left", before=self.plot_detector_button)
+        elif self.splash_controls.winfo_manager() and (kind != "Splash" or selected):
+            self.splash_controls.pack_forget()
 
     def input_grid(self) -> Grid:
         try:
@@ -544,6 +697,8 @@ class Editor:
                 try:
                     if isinstance(obj, (MaterialBlock, MaterialCircle)):
                         validate_block(obj, grid)
+                    elif isinstance(obj, MaterialSplash):
+                        validate_splash(obj, grid)
                     else:
                         validate_point(obj, grid)
                 except ValueError as exc:
@@ -572,29 +727,36 @@ class Editor:
             self.material_choice.set(name)
 
     def assign_material(self) -> None:
-        if self.selected is None or not isinstance(self.objects[self.selected][1], (MaterialBlock, MaterialCircle)):
-            messagebox.showerror("Assign material", "Select a block first.", parent=self.root)
+        if self.selected is None or not isinstance(
+                self.objects[self.selected][1], (MaterialBlock, MaterialCircle, MaterialSplash)):
+            messagebox.showerror("Assign material", "Select a material object first.", parent=self.root)
             return
         kind, block = self.objects[self.selected]
         try:
             er, mur, sigma = (self.number(name) for name in MATERIAL_FIELDS)
             updated = replace(block, epsilon_r=er, mu_r=mur, conductivity=sigma)
-            validate_block(updated, self.grid)
+            if isinstance(updated, MaterialSplash):
+                validate_splash(updated, self.grid)
+            else:
+                validate_block(updated, self.grid)
         except ValueError as exc:
             messagebox.showerror("Invalid material", str(exc), parent=self.root)
             return
         self.objects[self.selected] = kind, updated
         self.update_list()
+        self.update_property_panel()
         self.draw()
-        self.status.set(f"Assigned {self.material_choice.get()} material to selected block.")
+        self.status.set(f"Assigned {self.material_choice.get()} material to selected object.")
 
-    def object_from_form(self, kind: str) -> MaterialBlock | MaterialCircle | Point:
+    def object_from_form(self, kind: str) -> MaterialBlock | MaterialCircle | MaterialSplash | Point:
         x, y, z = (self.number(name) for name in ("x0", "y0", "z0"))
         if kind in ("Source", "Detector", "Source & Detector"):
             component = self.values["component"].get()
             point = Point((x, y, z), component)
             validate_point(point, self.grid)
             return point
+        if kind == "Splash":
+            raise ValueError("Select the Splash tool and click the canvas to generate its cells.")
         er, mur, sigma = (self.number(name) for name in ("epsilon_r", "mu_r", "conductivity"))
         if kind == "Circle":
             block = MaterialCircle((x, y), self.number("radius"), z, self.number("z1"), er, mur, sigma)
@@ -656,6 +818,7 @@ class Editor:
         self.mode.set(mode)
         self.objects = objects
         self.selected = None
+        self.tool.set("Select")
         self.circle_center = None
         self.drag_start = None
         self.steps.set(str(nt))
@@ -734,11 +897,22 @@ class Editor:
         self.use_reference.set(True)
         self.status.set("Reference selected. Check that it represents the intended background.")
 
-    def set_form(self, obj: MaterialBlock | MaterialCircle | Point) -> None:
+    def set_form(self, obj: MaterialBlock | MaterialCircle | MaterialSplash | Point) -> None:
         if isinstance(obj, Point):
             for name, value in zip(("x0", "y0", "z0"), obj.position):
                 self.values[name].set(f"{value:.6g}")
             self.values["component"].set(obj.component)
+        elif isinstance(obj, MaterialSplash):
+            if obj.cells:
+                for name, value in zip(("x0", "y0", "z0"),
+                                       tuple(sum(cell[axis] for cell in obj.cells) / len(obj.cells)
+                                             for axis in range(3))):
+                    self.values[name].set(f"{value:.8g}")
+            properties = (obj.epsilon_r, obj.mu_r, obj.conductivity)
+            for name, value in zip(MATERIAL_FIELDS, properties):
+                self.values[name].set(str(value))
+            self.material_choice.set(next((name for name, values in MATERIAL_PRESETS.items()
+                                           if values == properties), "Custom"))
         else:
             if isinstance(obj, MaterialCircle):
                 for name, value in zip(("x0", "y0", "z0", "z1", "radius"),
@@ -755,11 +929,17 @@ class Editor:
             properties = (obj.epsilon_r, obj.mu_r, obj.conductivity)
             self.material_choice.set(next((name for name, values in MATERIAL_PRESETS.items()
                                            if values == properties), "Custom"))
+        self.update_property_panel()
 
     def add_using_form(self) -> None:
         kind = self.tool.get()
         if kind == "Select":
             messagebox.showerror("Add object", "Choose a geometry or point tool first.", parent=self.root)
+            return
+        if kind == "Splash":
+            messagebox.showerror(
+                "Add object", "Click the canvas with the Splash tool to create a randomized cell pattern.",
+                parent=self.root)
             return
         try:
             obj = self.object_from_form(kind)
@@ -773,6 +953,7 @@ class Editor:
             self.canvas.delete("drag_preview")
             self.status.set("Circle added. Click a centre to add another.")
         self.update_list()
+        self.update_property_panel()
         self.draw()
 
     def apply_selected(self) -> None:
@@ -781,12 +962,19 @@ class Editor:
             return
         kind = self.objects[self.selected][0]
         try:
-            obj = self.object_from_form(kind)
+            if kind == "Splash" and isinstance(self.objects[self.selected][1], MaterialSplash):
+                previous = self.objects[self.selected][1]
+                er, mur, sigma = (self.number(name) for name in MATERIAL_FIELDS)
+                obj = replace(previous, epsilon_r=er, mu_r=mur, conductivity=sigma)
+                validate_splash(obj, self.grid)
+            else:
+                obj = self.object_from_form(kind)
         except ValueError as exc:
             messagebox.showerror("Invalid object", str(exc), parent=self.root)
             return
         self.objects[self.selected] = kind, obj
         self.update_list()
+        self.update_property_panel()
         self.draw()
 
     def delete_selected(self) -> None:
@@ -794,6 +982,7 @@ class Editor:
             del self.objects[self.selected]
             self.selected = None
             self.update_list()
+            self.update_property_panel()
             self.draw()
 
     def update_list(self) -> None:
@@ -803,6 +992,8 @@ class Editor:
                 text = f"{kind} {obj.component} {tuple(round(v, 4) for v in obj.position)}"
             elif isinstance(obj, MaterialCircle):
                 text = f"Circle {tuple(round(v, 3) for v in obj.center)} r={obj.radius:.3g}"
+            elif isinstance(obj, MaterialSplash):
+                text = f"Splash {len(obj.cells)} cells"
             else:
                 text = f"Block {tuple(round(v, 3) for v in obj.lower)} - {tuple(round(v, 3) for v in obj.upper)}"
             self.listbox.insert("end", f"{i + 1}. {text}")
@@ -810,14 +1001,63 @@ class Editor:
             self.listbox.selection_set(self.selected)
             self.listbox.see(self.selected)
 
+    def select_object(self, index: int | None) -> None:
+        self.selected = index
+        self.listbox.selection_clear(0, "end")
+        if index is None:
+            self.update_property_panel()
+            self.draw()
+            return
+        self.listbox.selection_set(index)
+        self.listbox.see(index)
+        kind, obj = self.objects[index]
+        self.tool.set(kind)
+        self.set_form(obj)
+        self.draw()
+
     def select_list(self, _) -> None:
         selection = self.listbox.curselection()
-        self.selected = selection[0] if selection else None
-        if self.selected is not None:
-            kind, obj = self.objects[self.selected]
-            self.tool.set(kind)
-            self.set_form(obj)
-        self.draw()
+        self.select_object(selection[0] if selection else None)
+
+    def select_list_object(self, event):
+        index = self.listbox.nearest(event.y)
+        if index < 0 or not self.listbox.bbox(index):
+            return "break"
+        self.select_object(index)
+        return "break"
+
+    def object_index_at(self, xy: tuple[float, float]) -> int | None:
+        _, _, width, height = self.bounds()
+        for i in range(len(self.objects) - 1, -1, -1):
+            obj = self.objects[i][1]
+            if isinstance(obj, Point):
+                hit = math.hypot((xy[0] - obj.position[0]) * width / self.grid.size[0],
+                                 (xy[1] - obj.position[1]) * height / self.grid.size[1]) < 10
+            elif isinstance(obj, MaterialSplash):
+                try:
+                    index = (cell_index(xy[0], self.grid.shape[0], self.grid.spacing[0]),
+                             cell_index(xy[1], self.grid.shape[1], self.grid.spacing[1]),
+                             cell_index(float(self.view_z.get()), self.grid.shape[2],
+                                        self.grid.spacing[2]))
+                    hit = index in set(splash_cell_indices(obj, self.grid))
+                except ValueError:
+                    hit = False
+            elif isinstance(obj, MaterialCircle):
+                hit = math.hypot(xy[0] - obj.center[0], xy[1] - obj.center[1]) <= obj.radius
+            else:
+                hit = obj.lower[0] <= xy[0] <= obj.upper[0] and obj.lower[1] <= xy[1] <= obj.upper[1]
+            if hit:
+                return i
+        return None
+
+    def select_canvas_object(self, event):
+        xy = self.xy_at(event)
+        if xy is not None:
+            index = self.object_index_at(xy)
+            if index is None:
+                self.tool.set("Select")
+            self.select_object(index)
+        return "break"
 
     def on_base(self, _) -> None:
         if self.mode.get() == "PCB":
@@ -857,8 +1097,15 @@ class Editor:
     def tool_changed(self, *_: object) -> None:
         self.circle_center = None
         self.drag_start = None
+        if (self.selected is not None and self.tool.get() != "Select"
+                and self.objects[self.selected][0] != self.tool.get()):
+            self.selected = None
+            if hasattr(self, "listbox"):
+                self.listbox.selection_clear(0, "end")
         if hasattr(self, "canvas"):
             self.canvas.delete("drag_preview")
+        if hasattr(self, "property_fields"):
+            self.update_property_panel()
 
     def circle_preview(self, event) -> None:
         if self.tool.get() != "Circle" or self.circle_center is None:
@@ -901,25 +1148,30 @@ class Editor:
             return
         kind = self.tool.get()
         if kind == "Select":
-            _, _, width, height = self.bounds()
-            for i in range(len(self.objects) - 1, -1, -1):
-                obj = self.objects[i][1]
-                if isinstance(obj, Point):
-                    hit = math.hypot((xy[0] - obj.position[0]) * width / self.grid.size[0],
-                                     (xy[1] - obj.position[1]) * height / self.grid.size[1]) < 10
-                elif isinstance(obj, MaterialCircle):
-                    hit = math.hypot(xy[0] - obj.center[0], xy[1] - obj.center[1]) <= obj.radius
-                else:
-                    hit = obj.lower[0] <= xy[0] <= obj.upper[0] and obj.lower[1] <= xy[1] <= obj.upper[1]
-                if hit:
-                    self.selected = i
-                    self.set_form(obj)
-                    self.update_list()
-                    self.draw()
+            self.select_object(self.object_index_at(xy))
+            return
+        if kind == "Splash":
+            try:
+                diameter = int(self.splash_diameter.get())
+                fill_percent = int(self.splash_fill.get())
+                cells = create_splash_cells(xy, float(self.view_z.get()), diameter,
+                                            fill_percent, self.grid)
+                if not cells:
+                    self.status.set("Splash fill is 0%; no object was created.")
                     return
-            self.selected = None
+                er, mur, sigma = (self.number(name) for name in MATERIAL_FIELDS)
+                splash = MaterialSplash(cells, er, mur, sigma)
+                validate_splash(splash, self.grid)
+            except ValueError as exc:
+                messagebox.showerror("Invalid splash", str(exc), parent=self.root)
+                return
+            self.objects.append(("Splash", splash))
+            self.selected = len(self.objects) - 1
             self.update_list()
+            self.update_property_panel()
             self.draw()
+            self.status.set(
+                f"Splash added: {len(cells)} cells, one cell thick at z={cells[0][2]:g} m.")
             return
         if kind == "Circle":
             if self.circle_center is None:
@@ -998,6 +1250,19 @@ class Editor:
             color = "#969fff" if obj.conductivity > 1e4 else "#ffc3c3"
             if obj.epsilon_r == 1 and obj.conductivity == 0:
                 color = "#dddddd"
+            if isinstance(obj, MaterialSplash):
+                faces = []
+                for indices in splash_cell_indices(obj, self.grid):
+                    x0, y0, z0 = (index * spacing for index, spacing in zip(indices, self.grid.spacing))
+                    x1, y1, z1 = (a + d for a, d in zip((x0, y0, z0), self.grid.spacing))
+                    bottom = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)]
+                    top = [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+                    faces.extend((bottom, top))
+                    faces.extend([bottom[j], bottom[(j+1) % 4],
+                                  top[(j+1) % 4], top[j]] for j in range(4))
+                axes.add_collection3d(Poly3DCollection(
+                    faces, facecolors=color, edgecolors="#777777", linewidths=0.3, alpha=0.4))
+                continue
             x0, y0, z0 = obj.lower
             x1, y1, z1 = obj.upper
             if isinstance(obj, MaterialCircle):
@@ -1021,7 +1286,8 @@ class Editor:
         axes.set_xlim3d(*limits[0])
         axes.set_ylim3d(*limits[1])
         axes.set_zlim3d(*limits[2])
-        notice.configure(text="Ideal shapes, not grid cells; overlapping materials are not resolved. "
+        notice.configure(text="Splash objects show grid cells; block/circle shapes are idealized. "
+                         "Overlapping materials are not resolved. "
                          "Orange = source, green = detector, purple = source & detector."
                          + (" PCB bitmap geometry is not shown." if self.mode.get() == "PCB" else ""))
         self.viewer_3d_state = state
@@ -1054,7 +1320,22 @@ class Editor:
             self.canvas.create_image(left, top, image=self.preview_image, anchor="nw")
         for i, (kind, obj) in enumerate(self.objects):
             selected = i == self.selected
-            if isinstance(obj, (MaterialBlock, MaterialCircle)):
+            if isinstance(obj, MaterialSplash):
+                color = "#969fff" if obj.conductivity > 1e4 else "#ffc3c3"
+                if obj.epsilon_r == 1 and obj.conductivity == 0:
+                    color = "#ffffff"
+                view_index = cell_index(z, shape[2], spacing[2])
+                for x_index, y_index, z_index in splash_cell_indices(obj, self.grid):
+                    if z_index != view_index:
+                        continue
+                    x0 = left + x_index * spacing[0] / size[0] * width
+                    x1 = left + (x_index + 1) * spacing[0] / size[0] * width
+                    y0 = top + (1 - (y_index + 1) * spacing[1] / size[1]) * height
+                    y1 = top + (1 - y_index * spacing[1] / size[1]) * height
+                    self.canvas.create_rectangle(
+                        x0, y0, x1, y1, fill=color,
+                        outline="black" if selected else "#777777", width=2 if selected else 1)
+            elif isinstance(obj, (MaterialBlock, MaterialCircle)):
                 # Preview the actual cell-centre inclusion used by the solver.
                 k = cell_index(z, shape[2], spacing[2])
                 if not obj.lower[2] <= (k + 0.5) * spacing[2] < obj.upper[2]:
@@ -1086,7 +1367,8 @@ class Editor:
             messagebox.showerror("GPR scan", "A simulation is already running.", parent=self.root)
             return
         antennas = [obj for kind, obj in self.objects if kind == "Source & Detector" and isinstance(obj, Point)]
-        materials = [(kind, obj) for kind, obj in self.objects if isinstance(obj, (MaterialBlock, MaterialCircle))]
+        materials = [(kind, obj) for kind, obj in self.objects
+                     if isinstance(obj, (MaterialBlock, MaterialCircle, MaterialSplash))]
         if not antennas or not materials:
             messagebox.showerror("GPR scan", "Add a Source & Detector and at least one target material.",
                                  parent=self.root)
@@ -1118,7 +1400,11 @@ class Editor:
         targets = tk.Listbox(window, selectmode="extended", exportselection=False, height=6, width=58)
         targets.grid(row=6, column=0, columnspan=3, sticky="ew")
         for i, (kind, obj) in enumerate(materials):
-            targets.insert("end", f"{i + 1}. {kind} {obj.lower} - {obj.upper}")
+            if isinstance(obj, MaterialSplash):
+                description = f"{len(obj.cells)} cells at z={obj.cells[0][2]:.3g} m"
+            else:
+                description = f"{obj.lower} - {obj.upper}"
+            targets.insert("end", f"{i + 1}. {kind} {description}")
         preview = tk.StringVar()
         ttk.Label(window, textvariable=preview, wraplength=500).grid(row=7, column=0, columnspan=3, sticky="w")
 
@@ -1355,8 +1641,8 @@ class Editor:
             nt = int(self.steps.get())
             if nt < 3:
                 raise ValueError("Time samples must be at least 3.")
-            blocks = tuple(obj for kind, obj in self.objects if kind in ("Block", "Circle")
-                           and isinstance(obj, (MaterialBlock, MaterialCircle)))
+            blocks = tuple(obj for kind, obj in self.objects if kind in ("Block", "Circle", "Splash")
+                           and isinstance(obj, (MaterialBlock, MaterialCircle, MaterialSplash)))
             sources = tuple(obj for kind, obj in self.objects if kind in ("Source", "Source & Detector")
                             and isinstance(obj, Point))
             detectors = tuple(obj for kind, obj in self.objects if kind in ("Detector", "Source & Detector")
