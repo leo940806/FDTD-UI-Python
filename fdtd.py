@@ -13,7 +13,7 @@ fifth time sample is saved. The full 3D field history is not retained.
 During playback, edit each slice's vmin and vmax and press Enter or Apply.
 Drag the time slider to inspect a recorded frame; this pauses playback.
 Use Play/Pause to resume or stop the animation.
-Runs use up to three CPU threads for independent field components on larger grids.
+Runs use CPU threads for independent field updates on larger grids.
 Sources add successive changes of a Gaussian to the split fields on every time
 step; this differs from the original MATLAB hard source and is not a calibrated current.
 New slice recordings include a red permittivity / blue conductivity overlay.
@@ -230,6 +230,7 @@ class FDTD:
             self.source_y = np.array([], dtype=int)
         self.point_sources = None if sources is None else []
         self._executor: ThreadPoolExecutor | None = None
+        self._parallel_workers = 1
         if self.point_sources is not None:
             for source in sources:
                 component, index = self.point_index(source)
@@ -356,24 +357,29 @@ class FDTD:
         return component, (indices[0], indices[1], indices[2])
 
     @contextmanager
-    def parallel_updates(self):
+    def parallel_updates(self, max_workers: int = 3):
         """Parallelize independent components during a run on sufficiently large grids."""
+        if not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers < 1:
+            raise ValueError("The maximum worker count must be a positive integer.")
         if self._executor is not None:
             raise RuntimeError("Parallel updates are already active for this simulation.")
-        if self.nx * self.ny * self.nz < PARALLEL_MIN_CELLS or (os.cpu_count() or 1) < 2:
+        workers = min(max_workers, os.cpu_count() or 1)
+        if self.nx * self.ny * self.nz < PARALLEL_MIN_CELLS or workers < 2:
             yield
             return
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="fdtd") as executor:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fdtd") as executor:
             self._executor = executor
+            self._parallel_workers = workers
             try:
                 yield
             finally:
                 self._executor = None
+                self._parallel_workers = 1
 
     @staticmethod
-    def _thread_update(update, error_settings) -> None:
+    def _thread_update(update, error_settings, *bounds) -> None:
         with np.errstate(**error_settings):
-            update()
+            update(*bounds)
 
     def _update_phase(self, updates) -> None:
         if self._executor is None:
@@ -381,75 +387,89 @@ class FDTD:
                 update()
         else:
             settings = np.geterr()
-            futures = [self._executor.submit(self._thread_update, update, settings) for update in updates]
+            chunks = min(self.nx, (self._parallel_workers + 2) // 3)
+            if chunks == 1:
+                futures = [self._executor.submit(self._thread_update, update, settings) for update in updates]
+            else:
+                futures = [
+                    self._executor.submit(self._thread_update, update, settings,
+                                          i * self.nx // chunks, (i + 1) * self.nx // chunks)
+                    for update in updates for i in range(chunks)
+                ]
             wait(futures)
             for future in futures:
                 future.result()
 
-    def _update_ex(self) -> None:
+    def _update_ex(self, start: int = 0, end: int | None = None) -> None:
         nx, ny, nz = self.nx, self.ny, self.nz
+        end = nx if end is None else end
         dy, dz = self.dy, self.dz
         (_, _), (aye, bye), (aze, bze) = self.e_coeff
         ex, exy, exz = self.ex, self.exy, self.exz
         hy, hz = self.hy, self.hz
-        s = np.s_[:nx, 1:ny, 1:nz]
-        exy[s] = aye[s] * exy[s] + bye[s] * (hz[s] - hz[:nx, :ny-1, 1:nz]) / dy
-        exz[s] = aze[s] * exz[s] - bze[s] * (hy[s] - hy[:nx, 1:ny, :nz-1]) / dz
+        s = np.s_[start:end, 1:ny, 1:nz]
+        exy[s] = aye[s] * exy[s] + bye[s] * (hz[s] - hz[start:end, :ny-1, 1:nz]) / dy
+        exz[s] = aze[s] * exz[s] - bze[s] * (hy[s] - hy[start:end, 1:ny, :nz-1]) / dz
         ex[s] = exy[s] + exz[s]
 
-    def _update_ey(self) -> None:
+    def _update_ey(self, start: int = 0, end: int | None = None) -> None:
         nx, ny, nz = self.nx, self.ny, self.nz
+        start, end = max(1, start), nx if end is None else end
         dx, dz = self.dx, self.dz
         (axe, bxe), (_, _), (aze, bze) = self.e_coeff
         ey, eyx, eyz = self.ey, self.eyx, self.eyz
         hx, hz = self.hx, self.hz
-        s = np.s_[1:nx, :ny, 1:nz]
-        eyx[s] = axe[s] * eyx[s] - bxe[s] * (hz[s] - hz[:nx-1, :ny, 1:nz]) / dx
-        eyz[s] = aze[s] * eyz[s] + bze[s] * (hx[s] - hx[1:nx, :ny, :nz-1]) / dz
+        s = np.s_[start:end, :ny, 1:nz]
+        eyx[s] = axe[s] * eyx[s] - bxe[s] * (hz[s] - hz[start-1:end-1, :ny, 1:nz]) / dx
+        eyz[s] = aze[s] * eyz[s] + bze[s] * (hx[s] - hx[start:end, :ny, :nz-1]) / dz
         ey[s] = eyx[s] + eyz[s]
 
-    def _update_ez(self) -> None:
+    def _update_ez(self, start: int = 0, end: int | None = None) -> None:
         nx, ny, nz = self.nx, self.ny, self.nz
+        start, end = max(1, start), nx if end is None else end
         dx, dy = self.dx, self.dy
         (axe, bxe), (aye, bye), (_, _) = self.e_coeff
         ez, ezx, ezy = self.ez, self.ezx, self.ezy
         hx, hy = self.hx, self.hy
-        s = np.s_[1:nx, 1:ny, :nz]
-        ezx[s] = axe[s] * ezx[s] + bxe[s] * (hy[s] - hy[:nx-1, 1:ny, :nz]) / dx
-        ezy[s] = aye[s] * ezy[s] - bye[s] * (hx[s] - hx[1:nx, :ny-1, :nz]) / dy
+        s = np.s_[start:end, 1:ny, :nz]
+        ezx[s] = axe[s] * ezx[s] + bxe[s] * (hy[s] - hy[start-1:end-1, 1:ny, :nz]) / dx
+        ezy[s] = aye[s] * ezy[s] - bye[s] * (hx[s] - hx[start:end, :ny-1, :nz]) / dy
         ez[s] = ezx[s] + ezy[s]
 
-    def _update_hx(self) -> None:
+    def _update_hx(self, start: int = 0, end: int | None = None) -> None:
         nx, ny, nz = self.nx, self.ny, self.nz
+        start, end = max(1, start), nx if end is None else end
         dy, dz = self.dy, self.dz
         (_, _), (ayh, byh), (azh, bzh) = self.h_coeff
         hx, hxy, hxz = self.hx, self.hxy, self.hxz
         ey, ez = self.ey, self.ez
-        s = np.s_[1:nx, :ny, :nz]
-        hxy[s] = ayh[s] * hxy[s] - byh[s] * (ez[1:nx, 1:ny+1, :nz] - ez[s]) / dy
-        hxz[s] = azh[s] * hxz[s] + bzh[s] * (ey[1:nx, :ny, 1:nz+1] - ey[s]) / dz
+        s = np.s_[start:end, :ny, :nz]
+        hxy[s] = ayh[s] * hxy[s] - byh[s] * (ez[start:end, 1:ny+1, :nz] - ez[s]) / dy
+        hxz[s] = azh[s] * hxz[s] + bzh[s] * (ey[start:end, :ny, 1:nz+1] - ey[s]) / dz
         hx[s] = hxy[s] + hxz[s]
 
-    def _update_hy(self) -> None:
+    def _update_hy(self, start: int = 0, end: int | None = None) -> None:
         nx, ny, nz = self.nx, self.ny, self.nz
+        end = nx if end is None else end
         dx, dz = self.dx, self.dz
         (axh, bxh), (_, _), (azh, bzh) = self.h_coeff
         hy, hyx, hyz = self.hy, self.hyx, self.hyz
         ex, ez = self.ex, self.ez
-        s = np.s_[:nx, 1:ny, :nz]
-        hyx[s] = axh[s] * hyx[s] + bxh[s] * (ez[1:nx+1, 1:ny, :nz] - ez[s]) / dx
-        hyz[s] = azh[s] * hyz[s] - bzh[s] * (ex[:nx, 1:ny, 1:nz+1] - ex[s]) / dz
+        s = np.s_[start:end, 1:ny, :nz]
+        hyx[s] = axh[s] * hyx[s] + bxh[s] * (ez[start+1:end+1, 1:ny, :nz] - ez[s]) / dx
+        hyz[s] = azh[s] * hyz[s] - bzh[s] * (ex[start:end, 1:ny, 1:nz+1] - ex[s]) / dz
         hy[s] = hyx[s] + hyz[s]
 
-    def _update_hz(self) -> None:
+    def _update_hz(self, start: int = 0, end: int | None = None) -> None:
         nx, ny, nz = self.nx, self.ny, self.nz
+        end = nx if end is None else end
         dx, dy = self.dx, self.dy
         (axh, bxh), (ayh, byh), (_, _) = self.h_coeff
         hz, hzx, hzy = self.hz, self.hzx, self.hzy
         ex, ey = self.ex, self.ey
-        s = np.s_[:nx, :ny, 1:nz]
-        hzx[s] = axh[s] * hzx[s] - bxh[s] * (ey[1:nx+1, :ny, 1:nz] - ey[s]) / dx
-        hzy[s] = ayh[s] * hzy[s] + byh[s] * (ex[:nx, 1:ny+1, 1:nz] - ex[s]) / dy
+        s = np.s_[start:end, :ny, 1:nz]
+        hzx[s] = axh[s] * hzx[s] - bxh[s] * (ey[start+1:end+1, :ny, 1:nz] - ey[s]) / dx
+        hzy[s] = ayh[s] * hzy[s] + byh[s] * (ex[start:end, 1:ny+1, 1:nz] - ex[s]) / dy
         hz[s] = hzx[s] + hzy[s]
 
     def step(self, t: int) -> None:

@@ -142,14 +142,56 @@ class FDTDTests(unittest.TestCase):
             self.assertIsNone(parallel._executor)
 
     def test_parallel_worker_errors_propagate_and_shutdown(self):
+        for workers in (3, 8):
+            with self.subTest(workers=workers):
+                sim = small_simulation()
+                sim.exy.fill(np.finfo(np.float32).max)
+                sim.e_coeff[1][0].fill(2)
+                with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=8):
+                    with self.assertRaises(FloatingPointError):
+                        if workers == 3:
+                            sim.run(3, progress=False)
+                        else:
+                            with sim.parallel_updates(workers), np.errstate(over="raise", invalid="raise", divide="raise"):
+                                sim.step(2)
+                self.assertIsNone(sim._executor)
+                self.assertEqual(sim.time_index, 1)
+
+    def test_partitioned_updates_match_sequential(self):
+        sources = (Point((0.025, 0.025, 0.025), "Ex"), Point((0.045, 0.025, 0.025), "Hz"))
+        for workers in (4, 8, 24):
+            with self.subTest(workers=workers):
+                sequential = FDTD(None, None, (10, 9, 10), (0.01, 0.02, 0.03), sources=sources)
+                parallel = FDTD(None, None, (10, 9, 10), (0.01, 0.02, 0.03), sources=sources)
+                rng = np.random.default_rng(42)
+                for name in FIELD_NAMES:
+                    field = getattr(sequential, name)
+                    field[:] = rng.normal(scale=0.01, size=field.shape).astype(np.float32)
+                    getattr(parallel, name)[:] = field
+                with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=24):
+                    with parallel.parallel_updates(workers):
+                        self.assertEqual(parallel._executor._max_workers, workers)
+                        for t in range(2, 8):
+                            sequential.step(t)
+                            parallel.step(t)
+                            for name in FIELD_NAMES:
+                                np.testing.assert_array_equal(getattr(parallel, name), getattr(sequential, name),
+                                                              err_msg=f"{name}, step {t}")
+                self.assertIsNone(parallel._executor)
+
+    def test_parallel_worker_limit_and_small_grid(self):
         sim = small_simulation()
-        sim.exy.fill(np.finfo(np.float32).max)
-        sim.e_coeff[1][0].fill(2)
-        with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=4):
-            with self.assertRaises(FloatingPointError):
-                sim.run(3, progress=False)
-        self.assertIsNone(sim._executor)
-        self.assertEqual(sim.time_index, 1)
+        for workers in (0, -1, True):
+            with self.subTest(workers=workers), self.assertRaises(ValueError):
+                with sim.parallel_updates(workers):
+                    pass
+        with sim.parallel_updates(8):
+            self.assertIsNone(sim._executor)
+        with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=2):
+            with sim.parallel_updates(8):
+                self.assertEqual(sim._executor._max_workers, 2)
+            with sim.parallel_updates(1):
+                self.assertIsNone(sim._executor)
 
     def test_blue_via_matches_reflected_bitmap_and_saved_overlay(self):
         sim = small_simulation()

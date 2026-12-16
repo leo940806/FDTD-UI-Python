@@ -46,12 +46,14 @@ from __future__ import annotations
 import math
 import hashlib
 import json
+import os
 import queue
 import random
 import threading
 import tkinter as tk
 import traceback
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -300,7 +302,7 @@ def build_simulation(mode: str, blocks: tuple[MaterialBlock | MaterialCircle | M
 
 def simulate(mode: str, blocks: tuple[MaterialBlock | MaterialCircle | MaterialSplash, ...], sources: tuple[Point, ...],
              detectors: tuple[Point, ...], nt: int, cancel: threading.Event,
-             report, slices: SliceSettings | None = None, grid: Grid = Grid()
+             report, slices: SliceSettings | None = None, grid: Grid = Grid(), *, max_workers: int = 3
              ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray] | None]:
     if nt < 3:
         raise ValueError("Time samples must be at least 3.")
@@ -319,7 +321,7 @@ def simulate(mode: str, blocks: tuple[MaterialBlock | MaterialCircle | MaterialS
         recorder.capture(1)
     signal = np.zeros((len(detectors), nt - 1), dtype=np.float32)
     signal[:, 0] = [getattr(simulation, name)[index] for name, index in positions]
-    with simulation.parallel_updates(), np.errstate(over="raise", invalid="raise", divide="raise"):
+    with simulation.parallel_updates(max_workers), np.errstate(over="raise", invalid="raise", divide="raise"):
         for t in range(2, nt):
             if cancel.is_set():
                 raise InterruptedError("Simulation cancelled.")
@@ -410,6 +412,8 @@ class Editor:
         self.splash_diameter = tk.StringVar(value="10")
         self.splash_fill = tk.StringVar(value="50")
         self.steps = tk.StringVar(value="300")
+        self.max_workers = tk.StringVar(value=str(min(3, os.cpu_count() or 1)))
+        self.gpr_parallel = tk.BooleanVar(value=False)
         self.use_reference = tk.BooleanVar(value=False)
         self.reference_name = tk.StringVar(value="No reference selected")
         self.animation_field = tk.StringVar(value="Ez")
@@ -578,6 +582,11 @@ class Editor:
         self.run_button.pack(side="left", padx=4)
         self.cancel_button = ttk.Button(row, text="Cancel", command=self.cancel.set, state="disabled")
         self.cancel_button.pack(side="left")
+        workers_row = ttk.Frame(right)
+        workers_row.pack(fill="x")
+        ttk.Label(workers_row, text="Max solver workers:").pack(side="left")
+        ttk.Combobox(workers_row, textvariable=self.max_workers, state="readonly", width=5,
+                     values=tuple(str(n) for n in range(1, (os.cpu_count() or 1) + 1))).pack(side="left", padx=4)
         reference_row = ttk.Frame(right)
         reference_row.pack(fill="x")
         self.save_reference_button = ttk.Button(reference_row, text="Save as Reference",
@@ -1407,6 +1416,9 @@ class Editor:
             targets.insert("end", f"{i + 1}. {kind} {description}")
         preview = tk.StringVar()
         ttk.Label(window, textvariable=preview, wraplength=500).grid(row=7, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(window, text="Run reference and target in parallel\n"
+                        "(each uses Max solver workers; more CPU and memory)",
+                        variable=self.gpr_parallel).grid(row=8, column=0, columnspan=3, sticky="w")
 
         def settings():
             selected = antenna.current()
@@ -1429,6 +1441,8 @@ class Editor:
             try:
                 self.require_applied_grid()
                 nt = int(self.steps.get())
+                max_workers = int(self.max_workers.get())
+                parallel = self.gpr_parallel.get()
                 if nt < 3:
                     raise ValueError("Time samples must be at least 3.")
                 points = settings()
@@ -1439,7 +1453,10 @@ class Editor:
                 validate_mode_grid(mode, grid)
                 blocks = tuple(obj for _, obj in materials)
                 for block in blocks:
-                    validate_block(block, grid)
+                    if isinstance(block, MaterialSplash):
+                        validate_splash(block, grid)
+                    else:
+                        validate_block(block, grid)
                 for point in points:
                     validate_point(point, grid)
             except ValueError as exc:
@@ -1447,9 +1464,12 @@ class Editor:
                 return
             pml = min(grid.shape) // 4
             estimated = math.prod(n + 2 * pml for n in grid.shape) * 36 * np.dtype(np.float32).itemsize
-            if estimated >= 512 * 1024**2 and not messagebox.askyesno(
+            total_estimated = estimated * (2 if parallel else 1)
+            simulation_count = "two concurrent simulations" if parallel else "one simulation"
+            if total_estimated >= 512 * 1024**2 and not messagebox.askyesno(
                     "Large grid", f"Field and material arrays alone require roughly "
-                    f"{estimated / 1024**3:.1f} GiB per simulation. Continue?", parent=window):
+                    f"{total_estimated / 1024**3:.1f} GiB for {simulation_count}; "
+                    "temporary arrays need additional memory. Continue?", parent=window):
                 return
             self.cancel.clear()
             self.run_button.config(state="disabled")
@@ -1461,11 +1481,11 @@ class Editor:
             def worker():
                 try:
                     times, traces = run_scan(
-                        simulate, mode, blocks, selected, points, nt, self.cancel,
+                        partial(simulate, max_workers=max_workers), mode, blocks, selected, points, nt, self.cancel,
                         lambda i, n, phase, done, total: self.messages.put(
                             ("gpr_progress", i, n, phase, done, total)), grid,
                         lambda i, sample_times, trace: self.messages.put(
-                            ("gpr_trace", i, sample_times, trace)))
+                            ("gpr_trace", i, sample_times, trace)), parallel=parallel)
                     self.messages.put(("gpr_done", scan_axis, points, times, traces, grid))
                 except (ValueError, OSError, MemoryError, FloatingPointError, InterruptedError) as exc:
                     self.messages.put(("error", str(exc)))
@@ -1480,8 +1500,8 @@ class Editor:
             var.trace_add("write", update_preview)
         axis.bind("<<ComboboxSelected>>", update_preview)
         antenna.bind("<<ComboboxSelected>>", update_preview)
-        ttk.Button(window, text="Run GPR scan", command=begin).grid(row=8, column=0, pady=8)
-        ttk.Button(window, text="Cancel", command=window.destroy).grid(row=8, column=1, pady=8)
+        ttk.Button(window, text="Run GPR scan", command=begin).grid(row=9, column=0, pady=8)
+        ttk.Button(window, text="Cancel", command=window.destroy).grid(row=9, column=1, pady=8)
         update_preview()
 
     def plot_radargram(self) -> None:
@@ -1639,6 +1659,7 @@ class Editor:
         try:
             self.require_applied_grid()
             nt = int(self.steps.get())
+            max_workers = int(self.max_workers.get())
             if nt < 3:
                 raise ValueError("Time samples must be at least 3.")
             blocks = tuple(obj for kind, obj in self.objects if kind in ("Block", "Circle", "Splash")
@@ -1684,7 +1705,7 @@ class Editor:
             try:
                 times, signals, recording = simulate(mode, blocks, sources, detectors, nt, self.cancel,
                                                       lambda done, total: self.messages.put(("progress", done, total)),
-                                                      slices, grid)
+                                                      slices, grid, max_workers=max_workers)
                 if reference is not None:
                     ref_times, ref_signals = reference[1], reference[2]
                     if not np.allclose(times, ref_times, rtol=1e-12, atol=0):

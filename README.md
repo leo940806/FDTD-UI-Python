@@ -66,7 +66,7 @@ Tcl/Tk component of your Python installation.
    **Apply to selected object** after editing its properties. Alternatively,
    select **Source & Detector** to excite and record the same component at
    the same location.
-5. Set **Time samples** and select **Run**. Detector signals open in a plot.
+5. Set **Time samples** and **Max solver workers**, then select **Run**. Detector signals open in a plot.
    The gain controls change the display only; use a gain rate of zero to see
    the original signal. **Plot Detector** reopens the last completed run's
    plot, even after scene edits. Reopened plots start with zero gain; the
@@ -102,8 +102,12 @@ The difference is a scattered-field estimate, not calibrated S11.
    and last position update as you edit; the endpoint is included only when
    reached by the resolution. Reverse scans are supported.
 4. Select one or more material objects as targets (Ctrl-click for multiple).
-   All unselected objects and the base remain in the reference scene. Run
-   the scan; **Cancel** stops it between solver steps.
+   All unselected objects and the base remain in the reference scene.
+5. Optionally select **Run reference and target in parallel**. It is off by
+   default; when enabled, the two simulations for each position run together.
+   Each can use up to **Max solver workers** threads, so CPU and memory use
+   increase and a speedup is not guaranteed. Run the scan; **Cancel** stops
+   both simulations between solver steps.
 
 Each position uses two independent simulations: reference without the
 selected targets, then the full scene. Other sources and detectors and the
@@ -145,10 +149,19 @@ depends on the scene. A colocated detector records the total field, including
 excitation and returning waves. References saved with the previous source model
 cannot be reused; run and save the reference again.
 
-Simulation runs automatically update independent field components on up to
-three CPU threads for larger grids. Small grids use sequential updates to avoid
-thread overhead. Speedup depends on the computer and grid; parallel updates may
-use additional temporary memory. No extra packages or CUDA are required.
+**Max solver workers** limits the threads used for field updates, for both
+single runs and GPR scans. Choose from 1 to the logical CPU count reported by
+Python; the default is 3 or the available count if smaller. This is not an OS
+CPU-affinity limit and does not limit other threads in Python or its libraries.
+For parallel GPR, the limit applies separately to each of the two simulations.
+Small padded grids (under 300,000 cells) still run sequentially to avoid thread
+overhead. This machine-specific setting is not stored in scene files.
+
+More workers are not necessarily faster: the solver performs many NumPy array
+operations and can be limited by memory traffic and thread overhead. Compare
+run times for your grid, and consider lower settings if extra workers do not
+help. Parallel updates may use additional temporary memory. No extra packages
+or CUDA are required.
 
 ## Limitations
 

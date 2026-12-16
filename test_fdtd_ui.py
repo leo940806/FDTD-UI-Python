@@ -99,6 +99,88 @@ class SceneTests(unittest.TestCase):
         np.testing.assert_array_equal(np.stack([update[3] for update in updates]), traces)
         np.testing.assert_array_equal(traces, np.ones((3, 4)))
 
+    def test_parallel_scan_overlaps_phases_and_preserves_trace_order(self):
+        grid = fdtd_ui.Grid((10, 10, 10))
+        target = MaterialBlock((0.03, 0.03, 0.02), (0.06, 0.06, 0.04), 1, 1, 0)
+        points = (Point((0.025, 0.045, 0.035), "Ex"), Point((0.045, 0.045, 0.035), "Ex"))
+        barrier = threading.Barrier(2, timeout=5)
+        target_done = threading.Event()
+        completed = []
+        traces_reported = []
+
+        def simulate(mode, blocks, sources, detectors, nt, cancel, report, grid):
+            barrier.wait()
+            if blocks:
+                target_done.set()
+            elif not target_done.wait(5):
+                raise TimeoutError("Target simulation did not finish.")
+            completed.append((sources[0], bool(blocks)))
+            return np.arange(nt - 1), np.full((1, nt - 1), len(blocks)), None
+
+        def trace_report(index, times, trace):
+            self.assertEqual(len(completed), index * 2)
+            traces_reported.append((index, trace.copy()))
+            target_done.clear()
+
+        times, traces = run_scan(simulate, "Empty", (target,), (0,), points, 5,
+                                 threading.Event(), lambda *_: None, grid, trace_report,
+                                 parallel=True)
+        self.assertEqual([index for index, _ in traces_reported], [1, 2])
+        np.testing.assert_array_equal(times, np.arange(4))
+        np.testing.assert_array_equal(traces, np.ones((2, 4)))
+
+    def test_parallel_scan_matches_sequential(self):
+        grid = fdtd_ui.Grid((10, 10, 10))
+        target = MaterialBlock((0.03, 0.03, 0.02), (0.06, 0.06, 0.04), 4, 1, 0)
+        points = (Point((0.025, 0.045, 0.035), "Ex"), Point((0.045, 0.045, 0.035), "Ex"))
+        args = (fdtd_ui.simulate, "Empty", (target,), (0,), points, 55)
+        with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=8):
+            sequential = run_scan(*args, threading.Event(), lambda *_: None, grid)
+            parallel = run_scan(*args, threading.Event(), lambda *_: None, grid, parallel=True)
+        np.testing.assert_array_equal(sequential[0], parallel[0])
+        np.testing.assert_array_equal(sequential[1], parallel[1])
+
+    def test_parallel_scan_failure_cancels_other_simulation(self):
+        grid = fdtd_ui.Grid((10, 10, 10))
+        target = MaterialBlock((0.03, 0.03, 0.02), (0.06, 0.06, 0.04), 1, 1, 0)
+        point = Point((0.025, 0.045, 0.035), "Ex")
+        barrier = threading.Barrier(2, timeout=5)
+        stopped = threading.Event()
+
+        def simulate(mode, blocks, sources, detectors, nt, cancel, report, grid):
+            barrier.wait()
+            if blocks:
+                raise ValueError("Target failed")
+            if not cancel.wait(5):
+                raise TimeoutError("Reference was not cancelled.")
+            stopped.set()
+            raise InterruptedError("Simulation cancelled.")
+
+        cancel = threading.Event()
+        with self.assertRaisesRegex(ValueError, "Target failed"):
+            run_scan(simulate, "Empty", (target,), (0,), (point,), 5,
+                     cancel, lambda *_: None, grid, parallel=True)
+        self.assertTrue(stopped.is_set())
+        self.assertTrue(cancel.is_set())
+
+    def test_parallel_scan_cancellation_stops_both_phases(self):
+        grid = fdtd_ui.Grid((10, 10, 10))
+        target = MaterialBlock((0.03, 0.03, 0.02), (0.06, 0.06, 0.04), 1, 1, 0)
+        point = Point((0.025, 0.045, 0.035), "Ex")
+        barrier = threading.Barrier(2, timeout=5)
+        stopped = []
+
+        def simulate(mode, blocks, sources, detectors, nt, cancel, report, grid):
+            barrier.wait()
+            cancel.set()
+            stopped.append(bool(blocks))
+            raise InterruptedError("Simulation cancelled.")
+
+        with self.assertRaises(InterruptedError):
+            run_scan(simulate, "Empty", (target,), (0,), (point,), 5,
+                     threading.Event(), lambda *_: None, grid, parallel=True)
+        self.assertCountEqual(stopped, [False, True])
+
     def test_splash_cell_pattern_fill_and_material_assignment(self):
         grid = fdtd_ui.Grid((20, 20, 10), (0.01, 0.01, 0.01))
         with patch("fdtd_ui.random.sample", side_effect=lambda values, count: list(values)[:count]):
@@ -176,13 +258,13 @@ class SceneTests(unittest.TestCase):
         block = MaterialBlock((0.02, 0.02, 0.02), (0.06, 0.06, 0.06), 4, 1, 0.1)
         settings = fdtd_ui.SliceSettings("Ex", ("xy", "xz", "yz"), (0.025, 0.025, 0.025), 2)
 
-        def run():
+        def run(max_workers=3):
             return fdtd_ui.simulate("Empty", (block,), sources, detectors, 10, threading.Event(),
-                                    lambda *_: None, settings, grid)
+                                    lambda *_: None, settings, grid, max_workers=max_workers)
 
-        sequential = run()
-        with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=4):
-            parallel = run()
+        sequential = run(1)
+        with patch("fdtd.PARALLEL_MIN_CELLS", 0), patch("fdtd.os.cpu_count", return_value=8):
+            parallel = run(8)
         np.testing.assert_array_equal(parallel[0], sequential[0])
         np.testing.assert_array_equal(parallel[1], sequential[1])
         self.assertEqual(parallel[2].keys(), sequential[2].keys())
@@ -387,6 +469,58 @@ class SceneTests(unittest.TestCase):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_gpr_scan_validates_splash_as_target_and_background(self):
+        root = tk.Tk()
+        try:
+            editor = fdtd_ui.Editor(root)
+            for variable in editor.grid_extents:
+                variable.set("0.1")
+            editor.apply_grid()
+            editor.steps.set("8")
+            ground = MaterialBlock((0, 0, 0), (0.1, 0.1, 0.05), 6, 1, 0)
+            anchor = Point((0.025, 0.025, 0.065), "Ex")
+            for selected, invalid in ((0, False), (1, False), (1, True)):
+                with self.subTest(selected=selected, invalid=invalid):
+                    splash = MaterialSplash(((0.035, 0.035, 0.025),), -1 if invalid else 4, 1, 0)
+                    editor.objects = [("Block", ground), ("Splash", splash), ("Source & Detector", anchor)]
+                    editor.gpr_parallel.set(selected == 1 and not invalid)
+                    editor.open_gpr_scan()
+                    dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+                    entries = [w for w in dialog.winfo_children() if type(w) is tk.ttk.Entry]
+                    for entry, value in zip(entries, ("0.015", "0.025", "0.01")):
+                        entry.delete(0, "end")
+                        entry.insert(0, value)
+                    targets = next(w for w in dialog.winfo_children() if isinstance(w, tk.Listbox))
+                    targets.selection_set(selected)
+                    button = next(w for w in dialog.winfo_children()
+                                  if isinstance(w, tk.ttk.Button) and w.cget("text") == "Run GPR scan")
+                    with patch.object(root, "report_callback_exception") as callback_error, \
+                         patch.object(editor, "initialize_live_radargram"), \
+                         patch.object(editor, "update_live_radargram"), \
+                         patch("fdtd_ui.messagebox.showerror") as error, \
+                         patch("fdtd_ui.simulate", wraps=fdtd_ui.simulate) as simulate:
+                        button.invoke()
+                        callback_error.assert_not_called()
+                        if invalid:
+                            error.assert_called_once()
+                            self.assertIn("epsilon_r", error.call_args.args[1])
+                            self.assertFalse(editor.worker.is_alive())
+                            dialog.destroy()
+                        else:
+                            self.assertIsNotNone(editor.worker)
+                            editor.worker.join(timeout=20)
+                            self.assertFalse(editor.worker.is_alive())
+                            editor.poll()
+                            error.assert_not_called()
+                            self.assertEqual(editor.status.get(), "GPR scan complete.")
+                            expected_background = (splash,) if selected == 0 else (ground,)
+                            self.assertCountEqual([call.args[1] for call in simulate.call_args_list],
+                                                  [expected_background, (ground, splash)] * 2)
+        finally:
+            for timer in root.tk.call("after", "info"):
+                root.after_cancel(timer)
+            root.destroy()
+
     def test_properties_follow_object_kind_and_right_click_selection(self):
         root = tk.Tk()
         try:
@@ -435,6 +569,7 @@ class DesktopTests(unittest.TestCase):
                 variable.set("0.1")
             editor.apply_grid()
             editor.steps.set("8")
+            editor.max_workers.set("1")
             anchor = Point((0.025, 0.025, 0.065), "Ex")
             ground = MaterialBlock((0, 0, 0), (0.1, 0.1, 0.05), 6, 1, 0)
             void = MaterialBlock((0.03, 0.03, 0.02), (0.06, 0.06, 0.04), 1, 1, 0)
@@ -442,6 +577,11 @@ class DesktopTests(unittest.TestCase):
             root.update()
             editor.open_gpr_scan()
             dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+            self.assertFalse(editor.gpr_parallel.get())
+            parallel_option = next(w for w in dialog.winfo_children()
+                                   if isinstance(w, tk.ttk.Checkbutton))
+            parallel_option.invoke()
+            self.assertTrue(editor.gpr_parallel.get())
             entries = [w for w in dialog.winfo_children() if type(w) is tk.ttk.Entry]
             for entry, value in zip(entries, ("0.015", "0.035", "0.01")):
                 entry.delete(0, "end")
@@ -450,12 +590,22 @@ class DesktopTests(unittest.TestCase):
             target_list.selection_set(1)
             button = next(w for w in dialog.winfo_children()
                           if isinstance(w, tk.ttk.Button) and w.cget("text") == "Run GPR scan")
-            with patch.object(editor, "plot_radargram") as plot:
+            with patch("fdtd_ui.math.prod", return_value=2_000_000), \
+                 patch("fdtd_ui.messagebox.askyesno", return_value=False) as warning:
+                button.invoke()
+                self.assertIn("two concurrent simulations", warning.call_args.args[1])
+                self.assertIsNone(editor.worker)
+            with patch.object(editor, "plot_radargram") as plot, \
+                 patch("fdtd_ui.simulate", wraps=fdtd_ui.simulate) as simulate, \
+                 patch("fdtd_ui.run_scan", wraps=run_scan) as scan:
                 button.invoke()
                 editor.worker.join(timeout=20)
                 self.assertFalse(editor.worker.is_alive())
                 editor.poll()
                 plot.assert_not_called()
+                self.assertTrue(scan.call_args.kwargs["parallel"])
+                self.assertEqual(len(simulate.call_args_list), 6)
+                self.assertTrue(all(call.kwargs["max_workers"] == 1 for call in simulate.call_args_list))
             self.assertEqual(editor.status.get(), "GPR scan complete.")
             axis, points, times, traces, _ = editor.last_radargram
             self.assertEqual(axis, "X")
@@ -761,11 +911,13 @@ class DesktopTests(unittest.TestCase):
             editor.objects.extend([("Source", Point((0.5, 0.5, 0.25), "Ex")),
                                    ("Detector", Point((0.5, 0.5, 0.25), "Ex"))])
             editor.steps.set("3")
+            editor.max_workers.set("2")
             with patch.object(fdtd_ui, "simulate", side_effect=ValueError("test run")) as simulate:
                 editor.start()
                 editor.worker.join(timeout=10)
                 self.assertFalse(editor.worker.is_alive())
                 self.assertEqual(simulate.call_args.args[1], (editor.objects[0][1],))
+                self.assertEqual(simulate.call_args.kwargs["max_workers"], 2)
                 self.assertEqual(editor.messages.get_nowait()[0], "error")
             editor.objects = editor.objects[:1]
             editor.tool.set("Select")

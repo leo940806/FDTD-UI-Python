@@ -2,10 +2,12 @@
 
 import math
 import threading
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 
 import numpy as np
 
-from fdtd import MaterialBlock, MaterialCircle, Point, cell_index
+from fdtd import MaterialBlock, MaterialCircle, MaterialSplash, Point, cell_index
 
 
 def scan_points(anchor: Point, axis: str, start: float, end: float, resolution: float,
@@ -44,9 +46,10 @@ def scan_points(anchor: Point, axis: str, start: float, end: float, resolution: 
     return tuple(points)
 
 
-def run_scan(simulate, mode: str, materials: tuple[MaterialBlock | MaterialCircle, ...],
+def run_scan(simulate, mode: str, materials: tuple[MaterialBlock | MaterialCircle | MaterialSplash, ...],
              targets: tuple[int, ...], points: tuple[Point, ...], nt: int,
-             cancel: threading.Event, report, grid, trace_report=None) -> tuple[np.ndarray, np.ndarray]:
+             cancel: threading.Event, report, grid, trace_report=None, *,
+             parallel: bool = False) -> tuple[np.ndarray, np.ndarray]:
     if not points or not targets or len(set(targets)) != len(targets):
         raise ValueError("Choose scan positions and one or more distinct target materials.")
     if any(not isinstance(i, int) or isinstance(i, bool) or i < 0 or i >= len(materials) for i in targets):
@@ -55,23 +58,42 @@ def run_scan(simulate, mode: str, materials: tuple[MaterialBlock | MaterialCircl
     background = tuple(obj for i, obj in enumerate(materials) if i not in target_set)
     differences = []
     times = np.empty(0, dtype=np.float64)
-    for i, point in enumerate(points):
-        for phase, blocks in (("Reference", background), ("Target", materials)):
+    report_lock = threading.Lock()
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="gpr") if parallel else nullcontext()
+    with pool as executor:
+        for i, point in enumerate(points):
+            def run_phase(phase, blocks):
+                if cancel.is_set():
+                    raise InterruptedError("GPR scan cancelled.")
+
+                def progress(done, total):
+                    with report_lock:
+                        report(i + 1, len(points), phase, done, total)
+
+                return simulate(mode, blocks, (point,), (point,), nt, cancel, progress, grid=grid)
+
+            if executor is None:
+                reference_result = run_phase("Reference", background)
+                target_result = run_phase("Target", materials)
+            else:
+                futures = (executor.submit(run_phase, "Reference", background),
+                           executor.submit(run_phase, "Target", materials))
+                wait(futures, return_when=FIRST_EXCEPTION)
+                for future in futures:
+                    if future.done() and future.exception() is not None:
+                        cancel.set()
+                        future.result()
+                reference_result, target_result = (future.result() for future in futures)
             if cancel.is_set():
                 raise InterruptedError("GPR scan cancelled.")
-            current_times, signals, _ = simulate(
-                mode, blocks, (point,), (point,), nt, cancel,
-                lambda done, total: report(i + 1, len(points), phase, done, total), grid=grid)
-            if phase == "Reference":
-                times = current_times
-                reference = signals[0]
-            else:
-                if not np.array_equal(times, current_times):
-                    raise ValueError("Reference and target sample times do not match.")
-                with np.errstate(over="raise", invalid="raise"):
-                    differences.append(signals[0].astype(np.float64) - reference)
-                if trace_report is not None:
-                    trace_report(i + 1, times, differences[-1])
+            times, reference, _ = reference_result
+            current_times, signals, _ = target_result
+            if not np.array_equal(times, current_times):
+                raise ValueError("Reference and target sample times do not match.")
+            with np.errstate(over="raise", invalid="raise"):
+                differences.append(signals[0].astype(np.float64) - reference[0])
+            if trace_report is not None:
+                trace_report(i + 1, times, differences[-1])
     if cancel.is_set():
         raise InterruptedError("GPR scan cancelled.")
     return times, np.stack(differences)

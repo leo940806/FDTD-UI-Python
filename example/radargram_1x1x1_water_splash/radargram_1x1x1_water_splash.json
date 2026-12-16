@@ -11,7 +11,7 @@
     0.01,
     0.01
   ],
-  "time_samples": 300,
+  "time_samples": 1000,
   "view_z_m": 0.5,
   "animation": {
     "field": "Ez",
@@ -1282,7 +1282,37 @@
           0.8,
           0.505
         ],
-        "component": "Ex"
+        "component": "Ez"
+      }
+    },
+    {
+      "kind": "Circle",
+      "properties": {
+        "center": [
+          0.48,
+          0.57
+        ],
+        "radius": 0.027782625,
+        "z0": 0.0,
+        "z1": 1.0,
+        "epsilon_r": 1.0,
+        "mu_r": 1.0,
+        "conductivity": 10000000.0
+      }
+    },
+    {
+      "kind": "Circle",
+      "properties": {
+        "center": [
+          0.48,
+          0.57
+        ],
+        "radius": 0.018,
+        "z0": 0.0,
+        "z1": 1.0,
+        "epsilon_r": 80.0,
+        "mu_r": 1.0,
+        "conductivity": 0.005
       }
     }
   ]
