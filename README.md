@@ -98,12 +98,16 @@ The difference is a scattered-field estimate, not calibrated S11.
 
 Each position uses two independent simulations: reference without the
 selected targets, then the full scene. Other sources and detectors and the
-single-run reference setting are ignored. The plot shows only target minus
-reference, with position horizontally and time increasing downward.
+single-run reference setting are ignored. The **Live Radargram** tab updates
+after each position's reference and target simulations complete. Use **Display
+style** to switch live between Seismic (red/blue) and Grayscale; this changes
+the colors only and does not normalize traces. The plot shows only target
+minus reference, with position horizontally and time increasing downward.
+**Plot Radargram** reopens the completed scan.
 Points map to containing cells; requested positions must map to distinct
-cells. **Plot Radargram** reopens the last completed scan; **Save radargram
-data** writes the difference traces, times, positions, component and grid
-to an NPZ file. Failed or cancelled scans leave the previous result intact.
+cells. **Save radargram data** writes the completed difference traces, times,
+positions, component and grid to an NPZ file. Failed or cancelled scans leave
+the previous completed result intact.
 
 This is an illustrative point-source field difference, not a physical antenna
 model or calibrated S11. It includes all changes caused by adding the targets,

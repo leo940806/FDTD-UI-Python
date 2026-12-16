@@ -27,7 +27,7 @@ animation uses the selected scene; Save Slices writes a replayable NPZ file.
 The animation opens paused; drag its time slider or press Play.
 Play Last and Save Slices use the last completed run, even after scene edits.
 Plot Detector reopens the detector plot from the last completed run.
-GPR Scan moves a colocated source/detector and plots target-minus-background traces.
+GPR Scan moves a colocated source/detector and updates a live target-minus-background radargram.
 Recordings remain in memory until saved and can be reopened with
 ``python fdtd.py --play <file.npz>``.
 Save Scene and Open Scene store and restore geometry and run settings as JSON.
@@ -332,6 +332,10 @@ class Editor:
         self.slice_data: dict[str, np.ndarray] | None = None
         self.last_detector_plot: tuple[np.ndarray, np.ndarray, tuple[Point, ...], bool] | None = None
         self.last_radargram = None
+        self.live_radargram = None
+        self.live_radargram_image = None
+        self.live_radargram_colorbar = None
+        self.live_radargram_style = tk.StringVar(value="Seismic")
         self.last_reference_data = None
         self.reference_data = None
         self.grid = Grid()
@@ -423,7 +427,13 @@ class Editor:
         self.play_button.pack(side="left", padx=5)
         self.save_slices_button = ttk.Button(animation_panel, text="Save Slices", command=self.save_slices, state="disabled")
         self.save_slices_button.pack(side="left")
-        self.canvas = tk.Canvas(left, background="white", highlightthickness=1,
+        self.display_tabs = ttk.Notebook(left)
+        self.display_tabs.pack(fill="both", expand=True)
+        scene_tab = ttk.Frame(self.display_tabs)
+        self.display_tabs.add(scene_tab, text="Scene")
+        self.live_radargram_tab = ttk.Frame(self.display_tabs)
+        self.display_tabs.add(self.live_radargram_tab, text="Live Radargram")
+        self.canvas = tk.Canvas(scene_tab, background="white", highlightthickness=1,
                                 highlightbackground="#999999")
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _: self.draw())
@@ -1160,13 +1170,16 @@ class Editor:
             self.cancel_button.config(state="normal")
             self.status.set("Initialising GPR scan...")
             scan_axis = axis.get()
+            self.initialize_live_radargram(scan_axis, points, grid)
 
             def worker():
                 try:
                     times, traces = run_scan(
                         simulate, mode, blocks, selected, points, nt, self.cancel,
                         lambda i, n, phase, done, total: self.messages.put(
-                            ("gpr_progress", i, n, phase, done, total)), grid)
+                            ("gpr_progress", i, n, phase, done, total)), grid,
+                        lambda i, sample_times, trace: self.messages.put(
+                            ("gpr_trace", i, sample_times, trace)))
                     self.messages.put(("gpr_done", scan_axis, points, times, traces, grid))
                 except (ValueError, OSError, MemoryError, FloatingPointError, InterruptedError) as exc:
                     self.messages.put(("error", str(exc)))
@@ -1238,6 +1251,101 @@ class Editor:
         canvas.get_tk_widget().pack(fill="both", expand=True)
         NavigationToolbar2Tk(canvas, window)
         canvas.draw()
+
+    def initialize_live_radargram(self, axis: str, points: tuple[Point, ...], grid: Grid) -> None:
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        from matplotlib.figure import Figure
+
+        for child in self.live_radargram_tab.winfo_children():
+            child.destroy()
+        figure = Figure(figsize=(8, 5))
+        axes = figure.subplots()
+        axes.set_title("Waiting for the first completed scan position")
+        axes.set_xlabel(f"{axis} position (m)")
+        axes.set_ylabel("Time (ns; MATLAB time index convention)")
+        axes.invert_yaxis()
+        controls = ttk.Frame(self.live_radargram_tab)
+        controls.pack(fill="x", padx=5, pady=4)
+        ttk.Label(controls, text="Display style:").pack(side="left")
+        self.live_radargram_style_control = ttk.Combobox(
+            controls, textvariable=self.live_radargram_style, state="readonly",
+            values=("Seismic", "Grayscale"), width=12)
+        self.live_radargram_style_control.pack(side="left", padx=5)
+        self.live_radargram_style_control.bind(
+            "<<ComboboxSelected>>", self.set_live_radargram_style)
+        canvas = FigureCanvasTkAgg(figure, master=self.live_radargram_tab)
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        self.live_radargram = {
+            "axis": axis,
+            "points": points,
+            "grid": grid,
+            "times": None,
+            "traces": [],
+            "axes": axes,
+            "canvas": canvas,
+        }
+        self.live_radargram_image = None
+        self.live_radargram_colorbar = None
+        canvas.draw()
+        self.display_tabs.select(self.live_radargram_tab)
+
+    def set_live_radargram_style(self, _event=None) -> None:
+        image = self.live_radargram_image
+        state = self.live_radargram
+        if image is None or state is None:
+            return
+        image.set_cmap("seismic" if self.live_radargram_style.get() == "Seismic" else "gray_r")
+        self.live_radargram_colorbar.update_normal(image)
+        state["canvas"].draw_idle()
+
+    def update_live_radargram(self, index: int, times: np.ndarray, trace: np.ndarray) -> None:
+        from matplotlib.colors import Normalize
+
+        state = self.live_radargram
+        if state is None:
+            return
+        if state["times"] is None:
+            state["times"] = times
+        state["traces"].append(trace)
+        traces = np.stack(state["traces"])
+        points = state["points"][:len(traces)]
+        axis = state["axis"]
+        axis_index = "XYZ".index(axis)
+        coordinates = np.array([point.position[axis_index] for point in points])
+        if coordinates[0] > coordinates[-1]:
+            coordinates = coordinates[::-1]
+            traces = traces[::-1]
+        if len(coordinates) > 1:
+            half_step = abs(coordinates[1] - coordinates[0]) / 2
+        else:
+            half_step = state["grid"].spacing[axis_index] / 2
+        x_edges = (coordinates[0] - half_step, coordinates[-1] + half_step)
+        sample_times = state["times"]
+        if points[0].component.startswith("H"):
+            sample_times = sample_times + (sample_times[1] - sample_times[0]) / 2
+        t_ns = sample_times * 1e9
+        half_time_step = (t_ns[1] - t_ns[0]) / 2
+        extent = (x_edges[0], x_edges[1], t_ns[-1] + half_time_step, t_ns[0] - half_time_step)
+        limit = float(np.max(np.abs(traces)))
+        if limit == 0:
+            limit = 1.0
+        if self.live_radargram_image is None:
+            self.live_radargram_image = state["axes"].imshow(
+                traces.T,
+                cmap="seismic" if self.live_radargram_style.get() == "Seismic" else "gray_r",
+                vmin=-limit, vmax=limit,
+                aspect="auto", interpolation="nearest", origin="upper", extent=extent)
+            self.live_radargram_colorbar = state["canvas"].figure.colorbar(
+                self.live_radargram_image, ax=state["axes"],
+                label=f"{points[0].component} difference")
+        else:
+            self.live_radargram_image.set_data(traces.T)
+            self.live_radargram_image.set_extent(extent)
+            self.live_radargram_image.set_norm(Normalize(vmin=-limit, vmax=limit))
+            self.live_radargram_colorbar.update_normal(self.live_radargram_image)
+        state["axes"].set_title(f"Live radargram - position {index}/{len(state['points'])}")
+        state["axes"].set_xlim(x_edges)
+        state["canvas"].draw_idle()
 
     def start(self) -> None:
         if self.worker is not None and self.worker.is_alive():
@@ -1318,13 +1426,14 @@ class Editor:
                 elif message[0] == "gpr_progress":
                     self.status.set(f"GPR {message[3]}: position {message[1]}/{message[2]}, "
                                     f"step {message[4]}/{message[5]}")
+                elif message[0] == "gpr_trace":
+                    self.update_live_radargram(message[1], message[2], message[3])
                 elif message[0] == "gpr_done":
                     self.run_button.config(state="normal")
                     self.cancel_button.config(state="disabled")
                     self.status.set("GPR scan complete.")
                     self.last_radargram = (message[1], message[2], message[3], message[4], message[5])
                     self.radargram_button.config(state="normal")
-                    self.plot_radargram()
                 elif message[0] == "error":
                     self.run_button.config(state="normal")
                     self.cancel_button.config(state="disabled")

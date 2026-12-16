@@ -69,6 +69,35 @@ class SceneTests(unittest.TestCase):
             run_scan(fdtd_ui.simulate, "Empty", (ground,), (), points, 5,
                      threading.Event(), lambda *_: None, grid)
 
+    def test_scan_reports_each_completed_difference_trace(self):
+        grid = fdtd_ui.Grid((10, 10, 10))
+        materials = (
+            MaterialBlock((0, 0, 0), (0.1, 0.1, 0.05), 6, 1, 0),
+            MaterialBlock((0.03, 0.03, 0.02), (0.06, 0.06, 0.04), 1, 1, 0),
+        )
+        points = scan_points(Point((0.025, 0.045, 0.035), "Ex"), "X", 0.025, 0.065,
+                             0.02, grid.shape, grid.spacing)
+        calls = []
+        updates = []
+
+        def simulate(mode, blocks, sources, detectors, nt, cancel, report, grid):
+            calls.append(blocks)
+            times = np.arange(nt - 1, dtype=np.float64)
+            value = float(len(blocks))
+            return times, np.full((1, nt - 1), value), None
+
+        times, traces = run_scan(
+            simulate, "Empty", materials, (1,), points, 5, threading.Event(),
+            lambda *_: None, grid,
+            lambda index, sample_times, trace: updates.append(
+                (index, len(calls), sample_times.copy(), trace.copy())))
+
+        self.assertEqual([(index, call_count) for index, call_count, *_ in updates],
+                         [(1, 2), (2, 4), (3, 6)])
+        np.testing.assert_array_equal(updates[-1][2], times)
+        np.testing.assert_array_equal(np.stack([update[3] for update in updates]), traces)
+        np.testing.assert_array_equal(traces, np.ones((3, 4)))
+
     def test_colocated_soft_source_pulse_returns_to_baseline(self):
         grid = fdtd_ui.Grid((16, 16, 16))
         for component in ("Ex", "Hx"):
@@ -348,12 +377,18 @@ class DesktopTests(unittest.TestCase):
                 editor.worker.join(timeout=20)
                 self.assertFalse(editor.worker.is_alive())
                 editor.poll()
-                plot.assert_called_once()
+                plot.assert_not_called()
             self.assertEqual(editor.status.get(), "GPR scan complete.")
             axis, points, times, traces, _ = editor.last_radargram
             self.assertEqual(axis, "X")
             self.assertEqual(traces.shape, (3, 7))
             self.assertEqual(str(editor.radargram_button.cget("state")), "normal")
+            self.assertEqual(editor.display_tabs.select(), str(editor.live_radargram_tab))
+            self.assertEqual(len(editor.live_radargram["traces"]), 3)
+            editor.live_radargram_style_control.set("Grayscale")
+            editor.live_radargram_style_control.event_generate("<<ComboboxSelected>>")
+            root.update()
+            self.assertEqual(editor.live_radargram_image.get_cmap().name, "gray_r")
             editor.radargram_button.invoke()
             root.update()
             plot = next(w for w in root.winfo_children()

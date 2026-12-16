@@ -46,7 +46,7 @@ def scan_points(anchor: Point, axis: str, start: float, end: float, resolution: 
 
 def run_scan(simulate, mode: str, materials: tuple[MaterialBlock | MaterialCircle, ...],
              targets: tuple[int, ...], points: tuple[Point, ...], nt: int,
-             cancel: threading.Event, report, grid) -> tuple[np.ndarray, np.ndarray]:
+             cancel: threading.Event, report, grid, trace_report=None) -> tuple[np.ndarray, np.ndarray]:
     if not points or not targets or len(set(targets)) != len(targets):
         raise ValueError("Choose scan positions and one or more distinct target materials.")
     if any(not isinstance(i, int) or isinstance(i, bool) or i < 0 or i >= len(materials) for i in targets):
@@ -70,6 +70,8 @@ def run_scan(simulate, mode: str, materials: tuple[MaterialBlock | MaterialCircl
                     raise ValueError("Reference and target sample times do not match.")
                 with np.errstate(over="raise", invalid="raise"):
                     differences.append(signals[0].astype(np.float64) - reference)
+                if trace_report is not None:
+                    trace_report(i + 1, times, differences[-1])
     if cancel.is_set():
         raise InterruptedError("GPR scan cancelled.")
     return times, np.stack(differences)
